@@ -1,4 +1,5 @@
 import os
+import hmac
 import sqlite3
 import subprocess
 import shutil
@@ -63,6 +64,9 @@ from datetime import timedelta
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=30)
 app.config['SESSION_COOKIE_HTTPONLY'] = True  # Prevent JavaScript access
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'  # CSRF protection
+# Behind an HTTPS reverse proxy (TRUST_PROXY), mark the cookie Secure so it
+# is never sent over plain HTTP. Left off for local HTTP development.
+app.config['SESSION_COOKIE_SECURE'] = bool(os.environ.get('TRUST_PROXY'))
 
 # Configure logging
 log_file = os.path.join(BASE_DIR, 'app.log')
@@ -115,7 +119,9 @@ def validate_csrf():
         if not request_token:
             request_token = request.headers.get('X-CSRF-Token')
         
-        return request_token == token
+        if not request_token:
+            return False
+        return hmac.compare_digest(request_token, token)
     return True
 
 # Rate limiting for login attempts, persisted in SQLite so limits apply
@@ -748,10 +754,7 @@ def login():
         session_token = session.get('csrf_token')
         form_token = request.form.get('csrf_token')
         
-        # Debug logging
-        app.logger.info(f'Login attempt - Session token: {session_token[:20] if session_token else None}..., Form token: {form_token[:20] if form_token else None}...')
-        
-        if not form_token or session_token != form_token:
+        if not form_token or not session_token or not hmac.compare_digest(session_token, form_token):
             app.logger.warning(f'CSRF token invalid from {ip}')
             return render_template('login.html', error='CSRF token 无效，请刷新页面重试')
         
@@ -771,8 +774,10 @@ def login():
         return render_template('login.html', error='密码错误')
     return render_template('login.html')
 
-@app.route('/logout')
+@app.route('/logout', methods=['POST'])
 def logout():
+    if not validate_csrf():
+        return jsonify({'error':'CSRF token 无效'}), 403
     session.pop('auth', None)
     return redirect('/')
 
