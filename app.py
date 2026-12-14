@@ -398,6 +398,7 @@ def compress_image(src_path, max_size=1200, quality=80):
     if not HAS_PIL:
         return src_path
     
+    tmp_path = src_path + '.tmp'
     try:
         ext = os.path.splitext(src_path)[1].lower()
         if ext == '.gif':
@@ -417,7 +418,7 @@ def compress_image(src_path, max_size=1200, quality=80):
             # Keep PNG transparency; convert palette images first.
             if img.mode not in ('RGB', 'RGBA'):
                 img = img.convert('RGBA')
-            img.save(src_path, 'PNG', optimize=True)
+            img.save(tmp_path, 'PNG', optimize=True)
         else:
             # JPEG path (also the default for unknown image types).
             if img.mode in ('RGBA', 'LA', 'P'):
@@ -429,12 +430,20 @@ def compress_image(src_path, max_size=1200, quality=80):
             save_kwargs = {'quality': quality, 'optimize': True}
             if exif_data:
                 save_kwargs['exif'] = exif_data
-            img.save(src_path, 'JPEG', **save_kwargs)
+            img.save(tmp_path, 'JPEG', **save_kwargs)
         
+        # Atomic replace: never truncate the original in place (crash safety,
+        # and hardlinked backups keep the old inode untouched).
+        os.replace(tmp_path, src_path)
         app.logger.info(f'Compressed image: {os.path.basename(src_path)} ({width}x{height} -> {img.size[0]}x{img.size[1]})')
         return src_path
     except Exception as e:
         app.logger.error(f'Image compression failed: {e}')
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
         return src_path
 
 def generate_thumbnail(src_path, thumb_path, size=400):

@@ -481,13 +481,13 @@ scp -r user@<服务器IP>:~/child-diary/uploads/ ./uploads/
 
 ### 14.1 备份脚本
 
-位置：
+位置：`backup.py`
 
-备份内容：app.py、diary.db、templates/、static/、uploads/（所有图片视频）
+备份内容：diary.db（SQL dump）、templates/、static/、uploads/（所有图片视频，含 originals/ 原图）
 
-输出文件：
+输出文件：`backups/child_diary_backup_<时间戳>.tar.gz`
 
-自动清理超过 30 天的旧备份。
+增量备份：uploads 中未变化的文件通过硬链接复用，不占额外磁盘；保留份数由 `BACKUP_KEEP` 环境变量控制（默认 30）。
 
 ### 14.2 定时任务
 
@@ -505,7 +505,14 @@ scp -r user@<服务器IP>:~/child-diary/uploads/ ./uploads/
 
 ### 14.5 恢复备份
 
-
+```bash
+tar xzf backups/child_diary_backup_<时间戳>.tar.gz
+cd child_diary_backup_<时间戳>
+# 数据库是 SQL dump（diary.sql.gz），导入到新库：
+gunzip -c diary.sql.gz | sqlite3 ../diary.db
+# 恢复上传文件：
+cp -r uploads/* ../uploads/
+```
 
 ### 14.6 备份目录结构
 
