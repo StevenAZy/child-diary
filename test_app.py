@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Unit tests for Child Diary application.
-Run with: python -m pytest test_app.py -v
+Run with: python -m unittest discover -v   (or: pytest)
 """
 
 import os
@@ -24,12 +24,6 @@ os.environ['SECRET_KEY'] = 'test-secret-key'
 
 from app import app, init_db, get_db, validate_file_content, allowed_file
 
-class TestConfig:
-    """Test configuration."""
-    TESTING = True
-    WTF_CSRF_ENABLED = False  # Disable CSRF for testing
-    SECRET_KEY = 'test-secret-key'
-
 class BaseTestCase(TestCase):
     """Base test case with setup and teardown."""
     
@@ -42,7 +36,6 @@ class BaseTestCase(TestCase):
         app.config['DATABASE'] = self.db_path
         app.config['UPLOAD_FOLDER'] = self.upload_dir
         app.config['TESTING'] = True
-        app.config['WTF_CSRF_ENABLED'] = False
         
         # Initialize database
         init_db()
@@ -1002,6 +995,90 @@ class TestSharedJs(BaseTestCase):
         self.assertIn('src="/static/upload.js"', page)
         self.assertIn('createFileQueue', page)
         self.assertNotIn('function compressImage', page)
+
+
+class TestMediaApi(BaseTestCase):
+    """Media append endpoint, entry deletion cleanup, update validation."""
+
+    def _jpeg(self):
+        from PIL import Image
+        import io
+        buf = io.BytesIO()
+        Image.new('RGB', (30, 30), 'red').save(buf, format='JPEG')
+        return buf.getvalue()
+
+    def _token(self):
+        import re
+        resp = self.app.get('/admin')
+        m = re.search(b'id="csrfToken" value="([^"]+)"', resp.data)
+        return m.group(1).decode() if m else ''
+
+    def test_append_media_to_entry(self):
+        from io import BytesIO
+        self.login()
+        eid = self.create_entry(title='T', content='C').get_json()['id']
+        resp = self.app.post(f'/api/entries/{eid}/media', data={
+            'csrf_token': self._token(),
+            'media': (BytesIO(self._jpeg()), 'more.jpg')
+        }, content_type='multipart/form-data')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()['uploaded'], 1)
+        db = get_db()
+        count = db.execute('SELECT COUNT(*) FROM media WHERE entry_id=?', (eid,)).fetchone()[0]
+        db.close()
+        self.assertEqual(count, 1)
+
+    def test_delete_entry_removes_files(self):
+        from io import BytesIO
+        self.login()
+        resp = self.create_entry(title='T', content='C')
+        eid = resp.get_json()['id']
+        self.app.post(f'/api/entries/{eid}/media', data={
+            'csrf_token': self._token(),
+            'media': (BytesIO(self._jpeg()), 'p.jpg')
+        }, content_type='multipart/form-data')
+        edir = os.path.join(self.upload_dir, str(eid))
+        self.assertTrue(os.path.isdir(edir))
+        del_resp = self.app.delete(f'/api/entries/{eid}', headers={'X-CSRF-Token': self._token()})
+        self.assertEqual(del_resp.status_code, 200)
+        self.assertFalse(os.path.exists(edir))
+        db = get_db()
+        self.assertIsNone(db.execute('SELECT 1 FROM entries WHERE id=?', (eid,)).fetchone())
+        self.assertEqual(db.execute('SELECT COUNT(*) FROM media WHERE entry_id=?', (eid,)).fetchone()[0], 0)
+        db.close()
+
+    def test_update_entry_validation(self):
+        self.login()
+        eid = self.create_entry(title='T', content='C').get_json()['id']
+        token = self._token()
+        bad = self.app.put(f'/api/entries/{eid}', json={
+            'csrf_token': token, 'title': 'T', 'content': 'C', 'entry_date': '2024-13-99'})
+        self.assertEqual(bad.status_code, 400)
+        missing = self.app.put(f'/api/entries/{eid}', json={
+            'csrf_token': token, 'title': '', 'content': 'C', 'entry_date': '2024-01-01'})
+        self.assertEqual(missing.status_code, 400)
+        ok = self.app.put(f'/api/entries/{eid}', json={
+            'csrf_token': token, 'title': 'T2', 'content': 'C2', 'entry_date': '2024-02-02'})
+        self.assertEqual(ok.status_code, 200)
+
+    def test_extract_date_endpoint(self):
+        from io import BytesIO
+        from PIL import Image
+        self.login()
+        img = Image.new('RGB', (10, 10))
+        exif = img.getexif()
+        exif.get_ifd(0x8769)[36867] = '2023:07:04 12:00:00'
+        buf = BytesIO()
+        img.save(buf, format='JPEG', exif=exif)
+        resp = self.app.post('/api/extract-date', data={
+            'csrf_token': self._token(),
+            'media': (BytesIO(buf.getvalue()), 'IMG_123.jpg')
+        }, content_type='multipart/form-data')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()['suggested_date'], '2023-07-04')
+
+    def test_extract_date_requires_auth(self):
+        self.assertEqual(self.app.post('/api/extract-date').status_code, 401)
 
 
 if __name__ == '__main__':
