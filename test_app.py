@@ -792,5 +792,25 @@ class TestHeicConversion(BaseTestCase):
             self.assertEqual(out.size, (10, 20))
 
 
+class TestConfigPaths(BaseTestCase):
+    """DATABASE_PATH / UPLOAD_FOLDER env options are honored."""
+
+    def test_resolve_relative(self):
+        from app import _resolve_path, BASE_DIR
+        self.assertEqual(_resolve_path('data/db.sqlite', 'diary.db'),
+                         os.path.join(BASE_DIR, 'data/db.sqlite'))
+
+    def test_resolve_absolute(self):
+        from app import _resolve_path
+        self.assertEqual(_resolve_path('/var/lib/diary/db.sqlite', 'diary.db'),
+                         '/var/lib/diary/db.sqlite')
+
+    def test_resolve_empty_uses_default(self):
+        from app import _resolve_path, BASE_DIR
+        for val in (None, '', '   '):
+            self.assertEqual(_resolve_path(val, 'uploads'),
+                             os.path.join(BASE_DIR, 'uploads'))
+
+
 if __name__ == '__main__':
     unittest_main()
