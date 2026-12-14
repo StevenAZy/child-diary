@@ -1,5 +1,6 @@
 import os
 import hmac
+import time
 import sqlite3
 import subprocess
 import shutil
@@ -8,10 +9,11 @@ import logging
 from logging.handlers import RotatingFileHandler
 from flask import Flask, render_template, request, jsonify, send_from_directory, redirect, session, Response
 from werkzeug.utils import secure_filename
-from datetime import datetime
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from markupsafe import Markup, escape
 from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import generate_password_hash, check_password_hash
 
 try:
     from pillow_heif import register_heif_opener
@@ -67,7 +69,6 @@ def get_or_create_secret_key():
 app.secret_key = get_or_create_secret_key()
 
 # Session configuration
-from datetime import timedelta
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=30)
 app.config['SESSION_COOKIE_HTTPONLY'] = True  # Prevent JavaScript access
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'  # CSRF protection
@@ -134,7 +135,6 @@ def validate_csrf():
 # Rate limiting for login attempts, persisted in SQLite so limits apply
 # across gunicorn workers and survive restarts. Expired rows are purged on
 # every check, so the table cannot grow unbounded.
-import time
 MAX_LOGIN_ATTEMPTS = 5
 LOGIN_BLOCK_TIME = 300  # 5 minutes
 
@@ -165,8 +165,7 @@ def clear_login_attempts(ip):
     finally:
         db.close()
 
-# Password hashing (use werkzeug.security)
-from werkzeug.security import generate_password_hash, check_password_hash
+# Password hashing uses werkzeug.security (imported at top).
 
 # Admin password hash. No default password is shipped — it must be provided via
 # ADMIN_PASSWORD_HASH (in .env or the environment). If it is missing, admin login
@@ -584,7 +583,7 @@ def generate_thumb(video_path, thumb_path):
         r = subprocess.run(['ffmpeg', '-i', video_path, '-ss', '00:00:01', '-vframes', '1', '-q:v', '2', '-y', thumb_path],
                           capture_output=True, timeout=30)
         return r.returncode == 0 and os.path.exists(thumb_path)
-    except:
+    except Exception:
         return False
 
 def extract_thumb_async(video_path):
@@ -1006,7 +1005,7 @@ def extract_date_from_files():
             # Clean up temp file
             try:
                 os.remove(tmp_path)
-            except:
+            except OSError:
                 pass
     
     # Return the earliest date if available
