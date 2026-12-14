@@ -7,7 +7,6 @@ Compresses images and generates thumbnails for faster loading.
 import os
 import sys
 import sqlite3
-from pathlib import Path
 
 # Add parent directory to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -48,7 +47,6 @@ def optimize_existing_images():
     
     for img in images:
         img_id = img['id']
-        entry_id = img['entry_id']
         filepath = img['filepath']
         
         # Full path to image
@@ -81,7 +79,7 @@ def optimize_existing_images():
                 print(f"    ✓ Compressed: {original_size / 1024:.1f} KB -> {new_size / 1024:.1f} KB (saved {saved / 1024:.1f} KB)")
                 optimized_count += 1
             else:
-                print(f"    - Already optimized")
+                print("    - Already optimized")
         except Exception as e:
             print(f"    ✗ Compression failed: {e}")
         
@@ -105,7 +103,7 @@ def optimize_existing_images():
             if not result['poster']:
                 thumb_rel = filepath.rsplit('.', 1)[0] + '_thumb.jpg'
                 cursor.execute("UPDATE media SET poster = ? WHERE id = ?", (thumb_rel, img_id))
-                print(f"    ✓ Updated database with existing thumbnail")
+                print("    ✓ Updated database with existing thumbnail")
     
     # Commit changes
     conn.commit()

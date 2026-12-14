@@ -1,0 +1,8 @@
+# Ruff configuration
+exclude = ["venv", "backups", "uploads"]
+line-length = 120
+
+[lint]
+select = ["E4", "E7", "E9", "F"]
+# E702: compact `stmt; stmt` style is used intentionally throughout this codebase
+ignore = ["E702"]

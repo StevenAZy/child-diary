@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [master, "improvements/**", "fix/**", "refactor/**", "chore/**"]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: JS syntax check
+        run: node --check static/upload.js
+
+      - name: Tests
+        run: python -m pytest test_app.py test_backup.py -q
