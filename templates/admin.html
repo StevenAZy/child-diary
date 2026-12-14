@@ -93,161 +93,57 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
     </form>
   </div>
 </div>
+<script src="/static/upload.js"></script>
 <script>
 document.getElementById('entryDate').valueAsDate=new Date();
-const fi=document.getElementById('fileInput'),dz=document.getElementById('dropZone'),pv=document.getElementById('preview');
 const st=document.getElementById('status');
 const pw=document.getElementById('progressWrap'),pb=document.getElementById('progressBar');
-let files=[],processing=false;
+const queue=createFileQueue({beforeAdd:extractDatesFromOriginalFiles});
+initDropZone(queue);
 
-dz.addEventListener('click',()=>fi.click());
-dz.addEventListener('dragover',e=>{e.preventDefault();dz.classList.add('dragover')});
-dz.addEventListener('dragleave',()=>dz.classList.remove('dragover'));
-dz.addEventListener('drop',e=>{e.preventDefault();dz.classList.remove('dragover');addAll(e.dataTransfer.files)});
-fi.addEventListener('change',()=>addAll(fi.files));
-
-function fmtSize(b){
-  if(b<1024)return b+'B';
-  if(b<1048576)return (b/1024).toFixed(0)+'KB';
-  return (b/1048576).toFixed(1)+'MB';
-}
-
-async function addAll(fList){
-  if(processing)return;
-  processing=true;
-  const total=fList.length;let done=0;
-  
-  // Extract dates from ORIGINAL files BEFORE compression
-  const originalFiles = Array.from(fList);
-  if(originalFiles.length > 0){
-    await extractDatesFromOriginalFiles(originalFiles);
-  }
-  
-  for(const f of fList){
-    done++;
-    if(f.type.startsWith('video/')&&f.size>100*1024*1024){
-      show('视频 '+f.name+' 太大('+fmtSize(f.size)+')，最大 100MB','err');continue;
-    }
-    if(f.type.startsWith('image/')){
-      st.textContent='压缩图片 '+done+'/'+total+'...';
-      const processed=await processImage(f).catch(()=>f);
-      files.push(processed);
-    }else{
-      files.push(f);
-    }
-  }
-  st.textContent='';
-  processing=false;
-  render();
-}
-
+// Extract dates from ORIGINAL files BEFORE compression (admin only)
 async function extractDatesFromOriginalFiles(originalFiles){
   st.textContent='正在读取拍摄日期...';
-  
   let earliestDate = null;
-  
   for(const f of originalFiles){
     if(!f.type.startsWith('image/')) continue;
-    
     try {
-      // Method 1: Try to get date from file.lastModified
       let date = null;
-      
       if(f.lastModified) {
         const d = new Date(f.lastModified);
         if(d.getFullYear() >= 2020) {
-          date = d.getFullYear() + '-' + 
-                 String(d.getMonth() + 1).padStart(2, '0') + '-' + 
+          date = d.getFullYear() + '-' +
+                 String(d.getMonth() + 1).padStart(2, '0') + '-' +
                  String(d.getDate()).padStart(2, '0');
-          console.log('Date from lastModified:', f.name, date);
         }
       }
-      
-      // Method 2: Try to extract from filename
-      if(!date) {
-        date = extractDateFromFilename(f.name);
-        if(date) console.log('Date from filename:', f.name, date);
-      }
-      
-      if(date && (!earliestDate || date < earliestDate)){
-        earliestDate = date;
-      }
+      if(!date) date = extractDateFromFilename(f.name);
+      if(date && (!earliestDate || date < earliestDate)) earliestDate = date;
     } catch(err) {
       console.log('Could not extract date from', f.name, err);
     }
   }
-  
   if(earliestDate){
     document.getElementById('entryDate').value = earliestDate;
     show('已从照片读取拍摄日期: ' + earliestDate, 'ok');
   } else {
-    console.log('No date extracted from any file');
     st.textContent='未能读取日期';
     setTimeout(() => st.textContent='', 2000);
   }
-  
   st.textContent='';
 }
 
 function extractDateFromFilename(filename){
-  // Try patterns like IMG_20240115_123456.jpg or 20240115_123456.jpg
   const match = filename.match(/(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])/);
-  if(match) {
-    return match[1] + '-' + match[2] + '-' + match[3];
-  }
+  if(match) return match[1] + '-' + match[2] + '-' + match[3];
   return null;
-}
-
-function processImage(file){
-  const name=file.name.toLowerCase();
-  if(name.endsWith('.heic')||name.endsWith('.heif'))return compressHEIC(file);
-  if(file.type.startsWith('image/'))return compressImage(file);
-  return Promise.resolve(file);
-}
-
-function compressHEIC(file){
-  return new Promise((resolve,reject)=>{
-    const r=new FileReader();r.onerror=reject;
-    r.onload=e=>{const img=new Image();img.onerror=reject;img.onload=()=>resolve(canvasToFile(img,file.name.replace(/\.[^.]+$/i,'.jpg')));img.src=e.target.result;};
-    r.readAsDataURL(file);
-  });
-}
-function compressImage(file){
-  return new Promise((resolve,reject)=>{
-    const r=new FileReader();r.onerror=reject;
-    r.onload=e=>{const img=new Image();img.onerror=reject;img.onload=()=>resolve(canvasToFile(img,file.name.replace(/\.[^.]+$/,'.jpg')));img.src=e.target.result;};
-    r.readAsDataURL(file);
-  });
-}
-function canvasToFile(img,name){
-  const MAX=2048;let w=img.width,h=img.height;
-  if(w>MAX||h>MAX){const r=Math.min(MAX/w,MAX/h);w=Math.round(w*r);h=Math.round(h*r);}
-  const c=document.createElement('canvas');c.width=w;c.height=h;
-  c.getContext('2d').drawImage(img,0,0,w,h);
-  return new Promise(resolve=>{c.toBlob(b=>{if(b)resolve(new File([b],name,{type:'image/jpeg'}));else resolve(new File([img.src],name,{type:'image/jpeg'}));},'image/jpeg',0.82);});
-}
-
-function render(){
-  pv.innerHTML='';
-  files.forEach((f,i)=>{
-    const d=document.createElement('div');d.className='preview-item';
-    if(f.type.startsWith('video/')){
-      d.innerHTML='<div class="vid"><span>🎬</span><span>'+fmtSize(f.size)+'</span></div>';
-    }else{
-      const img=document.createElement('img');img.src=URL.createObjectURL(f);d.appendChild(img);
-    }
-    const rb=document.createElement('button');rb.className='rm';rb.textContent='\u00d7';
-    rb.onclick=e=>{e.stopPropagation();files.splice(i,1);render()};
-    d.appendChild(rb);pv.appendChild(d);
-  });
 }
 
 document.getElementById('form').addEventListener('submit',async e=>{
   e.preventDefault();
-  if(processing){show('请等待文件处理完成','err');return;}
+  if(queue.processing){show('请等待文件处理完成','err');return;}
   const btn=document.getElementById('submitBtn');btn.disabled=true;
-  const totalSize=files.reduce((a,f)=>a+f.size,0);
-  const hasVideo=files.some(f=>f.type.startsWith('video/'));
+  const hasVideo=queue.files.some(f=>f.type.startsWith('video/'));
   pw.style.display='block';pb.style.width='0%';
   btn.textContent='上传中...';
 
@@ -256,42 +152,29 @@ document.getElementById('form').addEventListener('submit',async e=>{
   fd.append('entry_date',document.getElementById('entryDate').value);
   fd.append('title',document.getElementById('title').value);
   fd.append('content',document.getElementById('content').value);
-  for(const f of files)fd.append('media',f);
+  for(const f of queue.files)fd.append('media',f);
 
   try{
-    const xhr=new XMLHttpRequest();
-    xhr.open('POST','/api/entries');
-    xhr.upload.onprogress=function(e){
-      if(e.lengthComputable){
-        const pct=Math.round(e.loaded/e.total*100);
-        pb.style.width=pct+'%';
-        const loaded=fmtSize(e.loaded),total=fmtSize(e.total);
-        btn.textContent='上传中 '+loaded+'/'+total+' ('+pct+'%)';
-      }
-    };
-    const result=await new Promise((resolve,reject)=>{
-      xhr.onload=function(){
-        if(xhr.status===401){window.location='/login';reject();return;}
-        try{resolve(JSON.parse(xhr.responseText));}catch(err){reject(new Error('服务器返回错误'));}
-      };
-      xhr.onerror=function(){reject(new Error('网络错误，请检查连接'))};
-      xhr.ontimeout=function(){reject(new Error('上传超时'))};
-      xhr.timeout=600000;
-      xhr.send(fd);
+    const xhr=await uploadWithProgress('/api/entries',fd,e=>{
+      const pct=Math.round(e.loaded/e.total*100);
+      pb.style.width=pct+'%';
+      btn.textContent='上传中 '+fmtSize(e.loaded)+'/'+fmtSize(e.total)+' ('+pct+'%)';
     });
+    if(xhr.status===401){window.location='/login';return;}
+    let result;
+    try{result=JSON.parse(xhr.responseText);}catch(err){throw new Error('服务器返回错误');}
     if(result.success){
       let msg='发布成功！';
       if(hasVideo)msg+=' 视频正在后台转换，稍后刷新即可播放。';
       show(msg,'ok');
       document.getElementById('form').reset();
       document.getElementById('entryDate').valueAsDate=new Date();
-      files=[];render();
+      queue.files=[];queue.render();
     }else{show('发布失败：'+(result.error||''),'err')}
   }catch(err){show(err.message,'err')}
 
   btn.disabled=false;btn.textContent='发布';pw.style.display='none';
 });
-function show(t,c){const m=document.getElementById('msg');m.textContent=t;m.className='msg '+c;m.style.display='block';setTimeout(()=>m.style.display='none',5000)}
 </script>
 </body>
 </html>
