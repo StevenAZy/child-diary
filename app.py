@@ -182,18 +182,10 @@ def validate_file_content(file_data, expected_ext):
     # Unknown extension, allow by default
     return True
 
-def sanitize_content(content):
-    """Basic content sanitization to prevent XSS"""
-    # Remove potentially dangerous HTML tags
-    import re
-    # Allow basic formatting tags but remove script/event handlers
-    content = re.sub(r'<script[^>]*>.*?</script>', '', content, flags=re.DOTALL | re.IGNORECASE)
-    content = re.sub(r'<iframe[^>]*>.*?</iframe>', '', content, flags=re.DOTALL | re.IGNORECASE)
-    content = re.sub(r'<object[^>]*>.*?</object>', '', content, flags=re.DOTALL | re.IGNORECASE)
-    content = re.sub(r'<embed[^>]*>.*?</embed>', '', content, flags=re.DOTALL | re.IGNORECASE)
-    content = re.sub(r'on\w+\s*=\s*["\'][^"\'>]*["\']', '', content, flags=re.IGNORECASE)
-    content = re.sub(r'on\w+\s*=\s*[^\s>]+', '', content, flags=re.IGNORECASE)
-    return content
+# NOTE: User content is stored as-is. XSS is prevented at render time by
+# Jinja2 autoescape and the nl2br filter (which escapes before inserting <br>).
+# Do not add input-side blacklist sanitization: it is bypassable and corrupts
+# legitimate text containing angle brackets.
 
 def extract_image_date(file_path):
     """Extract capture date from image EXIF data"""
@@ -740,10 +732,6 @@ def create_entry():
     
     # If no date provided, try to extract from files
     if not entry_date and files:
-        # Sanitize content the same way the normal path does.
-        title = sanitize_content(title)
-        content = sanitize_content(content)
-        
         # Create a temporary entry to save files
         db = get_db()
         try:
@@ -788,10 +776,6 @@ def create_entry():
         datetime.strptime(entry_date, '%Y-%m-%d')
     except ValueError:
         return jsonify({'error':'日期格式无效'}), 400
-    
-    # Sanitize content
-    title = sanitize_content(title)
-    content = sanitize_content(content)
     
     db = get_db()
     try:
@@ -893,10 +877,6 @@ def update_entry(eid):
         datetime.strptime(entry_date, '%Y-%m-%d')
     except ValueError:
         return jsonify({'error':'日期格式无效'}), 400
-    
-    # Sanitize content
-    title = sanitize_content(title)
-    content = sanitize_content(content)
     
     db = get_db()
     try:
