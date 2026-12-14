@@ -8,7 +8,7 @@ import shutil
 import threading
 import logging
 from logging.handlers import RotatingFileHandler
-from flask import Flask, render_template, request, jsonify, send_from_directory, redirect, session, Response, g
+from flask import Flask, render_template, request, jsonify, send_from_directory, redirect, session, Response, g, has_app_context
 from werkzeug.utils import secure_filename
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
@@ -151,7 +151,7 @@ LOGIN_BLOCK_TIME = 300  # 5 minutes
 
 def is_rate_limited(ip):
     now = time.time()
-    db = get_db()
+    db = connect_db(app.config['DATABASE'])
     try:
         db.execute('DELETE FROM login_attempts WHERE ts < ?', (now - LOGIN_BLOCK_TIME,))
         count = db.execute('SELECT COUNT(*) FROM login_attempts WHERE ip=?', (ip,)).fetchone()[0]
@@ -161,7 +161,7 @@ def is_rate_limited(ip):
         db.close()
 
 def record_failed_login(ip):
-    db = get_db()
+    db = connect_db(app.config['DATABASE'])
     try:
         db.execute('INSERT INTO login_attempts (ip, ts) VALUES (?,?)', (ip, time.time()))
         db.commit()
@@ -169,7 +169,7 @@ def record_failed_login(ip):
         db.close()
 
 def clear_login_attempts(ip):
-    db = get_db()
+    db = connect_db(app.config['DATABASE'])
     try:
         db.execute('DELETE FROM login_attempts WHERE ip=?', (ip,))
         db.commit()
@@ -505,10 +505,30 @@ def connect_db(db_path):
     return db
 
 def get_db():
-    return connect_db(app.config['DATABASE'])
+    """Request-scoped connection, cached on flask.g and closed by teardown.
+
+    Outside an app context (startup scripts) returns a standalone connection
+    that the caller must close.
+    """
+    if not has_app_context():
+        return connect_db(app.config['DATABASE'])
+    path = app.config['DATABASE']
+    db = g.get('db')
+    if db is None or g.get('db_path') != path:
+        if db is not None:
+            db.close()
+        g.db = connect_db(path)
+        g.db_path = path
+    return g.db
+
+@app.teardown_appcontext
+def close_db(exc):
+    db = g.pop('db', None)
+    if db is not None:
+        db.close()
 
 def init_db():
-    db = get_db()
+    db = connect_db(app.config['DATABASE'])
     db.execute('''CREATE TABLE IF NOT EXISTS entries (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         title TEXT NOT NULL, content TEXT NOT NULL,
@@ -668,7 +688,7 @@ def recover_pending_conversions():
     Called at startup so daemon-thread conversions lost on redeploy are
     recovered instead of leaving 'pending' rows forever.
     """
-    db = get_db()
+    db = connect_db(app.config['DATABASE'])
     try:
         rows = db.execute("SELECT * FROM media WHERE status='pending'").fetchall()
     finally:
@@ -678,7 +698,7 @@ def recover_pending_conversions():
         base, ext = os.path.splitext(src_path)
         if ext.lower() != '.mov':
             # Not a conversion job; nothing to do
-            db = get_db()
+            db = connect_db(app.config['DATABASE'])
             db.execute('UPDATE media SET status=? WHERE id=?', ('ready', m['id']))
             db.commit(); db.close()
             continue
@@ -778,7 +798,7 @@ def save_uploaded_files(eid, files):
             if mtype == 'video':
                 threading.Thread(target=extract_thumb_async, args=(fpath,), daemon=True).start()
         count += 1
-    db.commit(); db.close()
+    db.commit()
     
     # Return the earliest date found, or None
     if extracted_dates:
@@ -808,7 +828,6 @@ def timeline():
         for m in media_rows:
             media_by_entry.setdefault(m['entry_id'], []).append(m)
     result = [{'entry': e, 'media': media_by_entry.get(e['id'], [])} for e in entries]
-    db.close()
     return render_template('timeline.html', entries=result, logged_in=is_logged_in(),
                            is_admin=bool(session.get('auth')),
                            page=page, per_page=per_page, total_pages=total_pages, total_entries=total)
@@ -876,10 +895,8 @@ def edit_page(eid):
     db = get_db()
     entry = db.execute('SELECT * FROM entries WHERE id=?', (eid,)).fetchone()
     if not entry:
-        db.close()
         return redirect('/')
     media = db.execute('SELECT * FROM media WHERE entry_id=?', (eid,)).fetchall()
-    db.close()
     return render_template('edit.html', entry=entry, media=media)
 
 def extract_dates_from_uploads(files):
@@ -967,8 +984,6 @@ def create_entry():
     except Exception as e:
         app.logger.error(f'Database error creating entry: {e}')
         return jsonify({'error':'数据库错误'}), 500
-    finally:
-        db.close()
     
     count, extracted_date = save_uploaded_files(eid, files)
     return jsonify({'id':eid, 'success':True, 'entry_date':entry_date})
@@ -1070,8 +1085,6 @@ def update_entry(eid):
     except Exception as e:
         app.logger.error(f'Database error updating entry {eid}: {e}')
         return jsonify({'error':'数据库错误'}), 500
-    finally:
-        db.close()
     
     return jsonify({'success':True})
 
@@ -1125,8 +1138,6 @@ def delete_media(mid):
     except Exception as e:
         app.logger.error(f'Database error deleting media {mid}: {e}')
         return jsonify({'error':'数据库错误'}), 500
-    finally:
-        db.close()
     
     return jsonify({'success':True})
 
@@ -1159,11 +1170,8 @@ def delete_entry(eid):
         db.execute('DELETE FROM entries WHERE id=?', (eid,))
         db.commit()
     except Exception as e:
-        db.close()
         app.logger.error(f'Database error deleting entry {eid}: {e}')
         return jsonify({'error':'数据库错误'}), 500
-    finally:
-        db.close()
     
     return jsonify({'success':True})
 

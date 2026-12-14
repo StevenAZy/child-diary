@@ -43,7 +43,7 @@ class BaseTestCase(TestCase):
         # Clear rate limiting (persisted table)
         db = get_db()
         db.execute('DELETE FROM login_attempts')
-        db.commit(); db.close()
+        db.commit()
         
         self.app = app.test_client()
         self.app_context = app.app_context()
@@ -112,7 +112,6 @@ class TestOutputEscaping(BaseTestCase):
         self.assertEqual(resp.status_code, 200)
         db = get_db()
         row = db.execute('SELECT content FROM entries').fetchone()
-        db.close()
         self.assertEqual(row['content'], text)
 
     def test_title_escaped_in_timeline(self):
@@ -362,13 +361,10 @@ class TestDatabase(BaseTestCase):
         """Connections use WAL journal mode and a busy timeout."""
         from app import get_db
         db = get_db()
-        try:
-            mode = db.execute('PRAGMA journal_mode').fetchone()[0]
-            timeout = db.execute('PRAGMA busy_timeout').fetchone()[0]
-            self.assertEqual(mode.lower(), 'wal')
-            self.assertGreaterEqual(timeout, 5000)
-        finally:
-            db.close()
+        mode = db.execute('PRAGMA journal_mode').fetchone()[0]
+        timeout = db.execute('PRAGMA busy_timeout').fetchone()[0]
+        self.assertEqual(mode.lower(), 'wal')
+        self.assertGreaterEqual(timeout, 5000)
 
     def test_database_indexes(self):
         """Test database indexes are created."""
@@ -458,7 +454,7 @@ class TestVideoConversion(BaseTestCase):
         db = get_db()
         cur = db.execute("INSERT INTO entries (title,content,entry_date) VALUES ('t','c','2024-01-01')")
         eid = cur.lastrowid
-        db.commit(); db.close()
+        db.commit()
         return eid
 
     def _add_media(self, eid, filepath, status='pending'):
@@ -466,13 +462,12 @@ class TestVideoConversion(BaseTestCase):
         cur = db.execute('INSERT INTO media (entry_id,filename,filepath,media_type,poster,status) '
                          'VALUES (?,?,?,?,?,?)', (eid, 'v.mov', filepath, 'video', '', status))
         mid = cur.lastrowid
-        db.commit(); db.close()
+        db.commit()
         return mid
 
     def _media_row(self, mid):
         db = get_db()
         row = db.execute('SELECT * FROM media WHERE id=?', (mid,)).fetchone()
-        db.close()
         return row
 
     def test_status_column_defaults_ready(self):
@@ -481,7 +476,7 @@ class TestVideoConversion(BaseTestCase):
         cur = db.execute('INSERT INTO media (entry_id,filename,filepath,media_type) '
                          'VALUES (?,?,?,?)', (eid, 'a.jpg', f'{eid}/a.jpg', 'image'))
         mid = cur.lastrowid
-        db.commit(); db.close()
+        db.commit()
         self.assertEqual(self._media_row(mid)['status'], 'ready')
 
     def test_migration_adds_status_to_old_schema(self):
@@ -521,7 +516,6 @@ class TestVideoConversion(BaseTestCase):
         eid = resp.get_json()['id']
         db = get_db()
         row = db.execute('SELECT * FROM media WHERE entry_id=?', (eid,)).fetchone()
-        db.close()
         self.assertEqual(row['status'], 'pending')
         self.assertTrue(row['filepath'].endswith('.mov'))
         self.assertTrue(os.path.exists(os.path.join(self.upload_dir, row['filepath'])))
@@ -651,14 +645,12 @@ class TestRateLimit(BaseTestCase):
         self.assertEqual(resp.status_code, 302)  # redirect to /admin
         db = get_db()
         count = db.execute('SELECT COUNT(*) FROM login_attempts').fetchone()[0]
-        db.close()
         self.assertEqual(count, 0)
 
     def test_attempts_persisted_in_db(self):
         self._post_password('wrong')
         db = get_db()
         count = db.execute('SELECT COUNT(*) FROM login_attempts').fetchone()[0]
-        db.close()
         self.assertEqual(count, 1)
 
     def test_expired_attempts_purged(self):
@@ -668,11 +660,10 @@ class TestRateLimit(BaseTestCase):
         old = _time.time() - LOGIN_BLOCK_TIME - 10
         for _ in range(5):
             db.execute('INSERT INTO login_attempts (ip, ts) VALUES (?,?)', ('1.2.3.4', old))
-        db.commit(); db.close()
+        db.commit()
         self.assertFalse(is_rate_limited('1.2.3.4'))
         db = get_db()
         count = db.execute('SELECT COUNT(*) FROM login_attempts').fetchone()[0]
-        db.close()
         self.assertEqual(count, 0)
 
 
@@ -741,7 +732,6 @@ class TestEntryDateAtomic(BaseTestCase):
         self.assertEqual(resp.get_json()['entry_date'], '2024-05-01')
         db = get_db()
         rows = db.execute('SELECT entry_date FROM entries').fetchall()
-        db.close()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]['entry_date'], '2024-05-01')  # no 2000-01-01 placeholder
 
@@ -759,7 +749,6 @@ class TestEntryDateAtomic(BaseTestCase):
         eid = resp.get_json()['id']
         db = get_db()
         row = db.execute('SELECT filepath FROM media WHERE entry_id=?', (eid,)).fetchone()
-        db.close()
         self.assertIsNotNone(row)
         path = os.path.join(self.upload_dir, row['filepath'])
         self.assertTrue(os.path.exists(path))
@@ -861,7 +850,6 @@ class TestPreserveOriginals(BaseTestCase):
         eid = resp.get_json()['id']
         db = get_db()
         row = db.execute('SELECT filepath FROM media WHERE entry_id=?', (eid,)).fetchone()
-        db.close()
         work = os.path.join(self.upload_dir, row['filepath'])
         orig = os.path.join(self.upload_dir, str(eid), 'originals', os.path.basename(row['filepath']))
         self.assertTrue(os.path.exists(orig))
@@ -884,7 +872,6 @@ class TestPreserveOriginals(BaseTestCase):
         eid = resp.get_json()['id']
         db = get_db()
         row = db.execute('SELECT filepath FROM media WHERE entry_id=?', (eid,)).fetchone()
-        db.close()
         self.assertTrue(row['filepath'].endswith('.jpg'))
         orig = os.path.join(self.upload_dir, str(eid), 'originals',
                             os.path.basename(row['filepath']).rsplit('.', 1)[0] + '.heic')
@@ -895,7 +882,6 @@ class TestPreserveOriginals(BaseTestCase):
         eid = resp.get_json()['id']
         db = get_db()
         row = db.execute('SELECT id, filepath FROM media WHERE entry_id=?', (eid,)).fetchone()
-        db.close()
         orig = os.path.join(self.upload_dir, str(eid), 'originals', os.path.basename(row['filepath']))
         self.assertTrue(os.path.exists(orig))
         del_resp = self.app.delete(f"/api/media/{row['id']}", headers={'X-CSRF-Token': token})
@@ -1025,7 +1011,6 @@ class TestMediaApi(BaseTestCase):
         self.assertEqual(resp.get_json()['uploaded'], 1)
         db = get_db()
         count = db.execute('SELECT COUNT(*) FROM media WHERE entry_id=?', (eid,)).fetchone()[0]
-        db.close()
         self.assertEqual(count, 1)
 
     def test_delete_entry_removes_files(self):
@@ -1045,7 +1030,6 @@ class TestMediaApi(BaseTestCase):
         db = get_db()
         self.assertIsNone(db.execute('SELECT 1 FROM entries WHERE id=?', (eid,)).fetchone())
         self.assertEqual(db.execute('SELECT COUNT(*) FROM media WHERE entry_id=?', (eid,)).fetchone()[0], 0)
-        db.close()
 
     def test_update_entry_validation(self):
         self.login()
@@ -1119,6 +1103,36 @@ class TestCspNonce(BaseTestCase):
     def test_deprecated_xss_header_removed(self):
         resp = self.app.get('/login')
         self.assertNotIn('X-XSS-Protection', resp.headers)
+
+
+class TestDbLifecycle(BaseTestCase):
+    """g-scoped connections: shared per context, closed on teardown."""
+
+    def test_same_connection_within_context(self):
+        self.assertIs(get_db(), get_db())
+
+    def test_teardown_closes_connection(self):
+        with app.app_context():
+            db = get_db()
+            db.execute('SELECT 1')
+        with self.assertRaises(sqlite3.ProgrammingError):
+            db.execute('SELECT 1')  # closed by teardown_appcontext
+
+    def test_config_switch_reopens_connection(self):
+        """Changing DATABASE mid-context must not reuse the old connection."""
+        db1 = get_db()
+        old = app.config['DATABASE']
+        fd, other = tempfile.mkstemp(suffix='.db')
+        os.close(fd)
+        self.addCleanup(os.remove, other)
+        try:
+            app.config['DATABASE'] = other
+            db2 = get_db()
+            self.assertIsNot(db1, db2)
+            init_db()
+            db2.execute('SELECT COUNT(*) FROM entries')
+        finally:
+            app.config['DATABASE'] = old
 
 
 if __name__ == '__main__':
