@@ -24,8 +24,15 @@ except ImportError:
 app = Flask(__name__)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, '.env'))
-app.config['UPLOAD_FOLDER'] = os.path.join(BASE_DIR, 'uploads')
-app.config['DATABASE'] = os.path.join(BASE_DIR, 'diary.db')
+
+def _resolve_path(value, default):
+    """Resolve a configured path: absolute as-is, relative to BASE_DIR."""
+    value = (value or '').strip() or default
+    return value if os.path.isabs(value) else os.path.join(BASE_DIR, value)
+
+# Configurable via .env / environment (see .env.example)
+app.config['UPLOAD_FOLDER'] = _resolve_path(os.environ.get('UPLOAD_FOLDER'), 'uploads')
+app.config['DATABASE'] = _resolve_path(os.environ.get('DATABASE_PATH'), 'diary.db')
 app.config['MAX_CONTENT_LENGTH'] = 500 * 1024 * 1024
 
 # When running behind a reverse proxy (e.g. Cloudflare Tunnel), trust its
