@@ -511,8 +511,19 @@ def convert_heic(src_path):
     jpg_path = src_path.rsplit('.',1)[0] + '.jpg'
     if HAS_PIL:
         try:
+            from PIL import ImageOps
             img = Image.open(src_path)
-            img.save(jpg_path, 'JPEG', quality=90)
+            # Apply EXIF orientation (no-op if the decoder already rotated)
+            # so portrait photos are never saved sideways.
+            img = ImageOps.exif_transpose(img)
+            if img.mode not in ('RGB', 'L'):
+                img = img.convert('RGB')
+            # Preserve EXIF (capture date, camera info) in the JPEG output.
+            save_kwargs = {'quality': 90}
+            exif = img.info.get('exif')
+            if exif:
+                save_kwargs['exif'] = exif
+            img.save(jpg_path, 'JPEG', **save_kwargs)
             os.remove(src_path)
             return jpg_path
         except Exception:
