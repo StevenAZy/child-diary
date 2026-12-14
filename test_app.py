@@ -749,5 +749,48 @@ class TestEntryDateAtomic(BaseTestCase):
         img.load()
 
 
+class TestHeicConversion(BaseTestCase):
+    """HEIC -> JPEG keeps EXIF capture date and correct orientation."""
+
+    def _make_heic(self, orientation=None, original='2024:05:01 10:30:00'):
+        from PIL import Image
+        img = Image.new('RGB', (20, 10), 'red')
+        exif = img.getexif()
+        if orientation:
+            exif[274] = orientation
+        if original:
+            exif.get_ifd(0x8769)[36867] = original
+        fd, path = tempfile.mkstemp(suffix='.heic')
+        os.close(fd)
+        img.save(path, exif=exif.tobytes())
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        return path
+
+    def test_convert_preserves_capture_date(self):
+        try:
+            import pillow_heif  # noqa: F401
+        except ImportError:
+            self.skipTest('pillow-heif not installed')
+        from app import convert_heic, extract_image_date
+        src = self._make_heic()
+        jpg = convert_heic(src)
+        self.assertIsNotNone(jpg)
+        self.assertFalse(os.path.exists(src))
+        self.assertEqual(extract_image_date(jpg), '2024-05-01')
+
+    def test_convert_portrait_orientation(self):
+        try:
+            import pillow_heif  # noqa: F401
+        except ImportError:
+            self.skipTest('pillow-heif not installed')
+        from app import convert_heic
+        from PIL import Image
+        src = self._make_heic(orientation=6)  # 20x10 landscape -> 10x20 portrait
+        jpg = convert_heic(src)
+        self.assertIsNotNone(jpg)
+        with Image.open(jpg) as out:
+            self.assertEqual(out.size, (10, 20))
+
+
 if __name__ == '__main__':
     unittest_main()
