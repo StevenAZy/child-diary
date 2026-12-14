@@ -333,5 +333,70 @@ class TestDatabase(BaseTestCase):
         
         conn.close()
 
+class TestExifDateExtraction(BaseTestCase):
+    """Test EXIF capture-date extraction (DateTimeOriginal lives in Exif sub-IFD)."""
+
+    def _make_jpeg(self, top_datetime=None, original=None, digitized=None):
+        """Create a JPEG with optional EXIF date tags."""
+        from PIL import Image
+        img = Image.new('RGB', (10, 10), 'red')
+        exif = img.getexif()
+        if top_datetime:
+            exif[306] = top_datetime
+        ifd = exif.get_ifd(0x8769)
+        if original:
+            ifd[36867] = original
+        if digitized:
+            ifd[36868] = digitized
+        fd, path = tempfile.mkstemp(suffix='.jpg')
+        os.close(fd)
+        img.save(path, exif=exif)
+        self.addCleanup(os.remove, path)
+        return path
+
+    def test_datetime_original_in_sub_ifd(self):
+        """DateTimeOriginal (36867) in Exif sub-IFD must be found."""
+        from app import extract_image_date
+        path = self._make_jpeg(original='2024:05:01 10:30:00')
+        self.assertEqual(extract_image_date(path), '2024-05-01')
+
+    def test_original_preferred_over_datetime(self):
+        """DateTimeOriginal takes priority over top-level DateTime (306)."""
+        from app import extract_image_date
+        path = self._make_jpeg(top_datetime='2023:01:01 00:00:00',
+                               original='2024:05:01 10:30:00')
+        self.assertEqual(extract_image_date(path), '2024-05-01')
+
+    def test_digitized_fallback(self):
+        """DateTimeDigitized (36868) used when DateTimeOriginal missing."""
+        from app import extract_image_date
+        path = self._make_jpeg(digitized='2022:08:15 09:00:00')
+        self.assertEqual(extract_image_date(path), '2022-08-15')
+
+    def test_top_level_datetime_fallback(self):
+        """Top-level DateTime (306) used when sub-IFD tags missing."""
+        from app import extract_image_date
+        path = self._make_jpeg(top_datetime='2021:12:31 23:59:59')
+        self.assertEqual(extract_image_date(path), '2021-12-31')
+
+    def test_invalid_date_falls_through(self):
+        """Malformed DateTimeOriginal falls back to next candidate."""
+        from app import extract_image_date
+        path = self._make_jpeg(original='not-a-date',
+                               top_datetime='2020:06:01 08:00:00')
+        self.assertEqual(extract_image_date(path), '2020-06-01')
+
+    def test_no_exif_returns_none_or_fallback(self):
+        """Image without EXIF must not crash."""
+        from app import extract_image_date
+        from PIL import Image
+        fd, path = tempfile.mkstemp(suffix='.jpg')
+        os.close(fd)
+        Image.new('RGB', (10, 10)).save(path)
+        self.addCleanup(os.remove, path)
+        result = extract_image_date(path)  # may fall back to ctime; must not raise
+        self.assertTrue(result is None or isinstance(result, str))
+
+
 if __name__ == '__main__':
     unittest_main()
