@@ -2,6 +2,15 @@
 """
 Automated backup script for Child Diary application.
 Backs up database, uploads, templates, and static files.
+
+Uploads are backed up incrementally via hard links: unchanged files cost
+no extra disk space across backups. This is safe because the app never
+modifies files in place (compress_image uses atomic os.replace).
+
+Restore:
+  tar xzf child_diary_backup_<ts>.tar.gz
+  gunzip -c child_diary_backup_<ts>/diary.sql.gz | sqlite3 diary.db
+  cp -r child_diary_backup_<ts>/uploads/* uploads/
 """
 
 import os
@@ -20,7 +29,7 @@ DB_FILE = os.path.join(BASE_DIR, 'diary.db')
 UPLOADS_DIR = os.path.join(BASE_DIR, 'uploads')
 TEMPLATES_DIR = os.path.join(BASE_DIR, 'templates')
 STATIC_DIR = os.path.join(BASE_DIR, 'static')
-KEEP_BACKUPS = 30  # Keep last 30 backups
+KEEP_BACKUPS = int(os.environ.get('BACKUP_KEEP', '30'))  # Retention count (hard links make this cheap)
 
 def create_backup_dir():
     """Create backup directory if it doesn't exist."""
@@ -37,7 +46,7 @@ def backup_database(backup_path):
         print(f"Warning: Database file not found: {DB_FILE}")
         return False
     
-    db_backup_path = os.path.join(backup_path, 'diary.db.gz')
+    db_backup_path = os.path.join(backup_path, 'diary.sql.gz')
     
     try:
         # Use SQLite backup API for consistent backup
@@ -60,8 +69,15 @@ def backup_database(backup_path):
         print(f"✗ Database backup failed: {e}")
         return False
 
+def _link_or_copy(src, dst):
+    """Hard link when possible (same filesystem), else fall back to copy."""
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
 def backup_directory(src_dir, backup_path, dir_name):
-    """Backup a directory with compression."""
+    """Backup a directory incrementally using hard links for unchanged files."""
     if not os.path.exists(src_dir):
         print(f"Warning: Directory not found: {src_dir}")
         return False
@@ -69,7 +85,7 @@ def backup_directory(src_dir, backup_path, dir_name):
     dest_dir = os.path.join(backup_path, dir_name)
     
     try:
-        shutil.copytree(src_dir, dest_dir, dirs_exist_ok=True)
+        shutil.copytree(src_dir, dest_dir, dirs_exist_ok=True, copy_function=_link_or_copy)
         print(f"✓ {dir_name} backed up: {dest_dir}")
         return True
     except Exception as e:
