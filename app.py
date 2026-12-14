@@ -6,7 +6,7 @@ import shutil
 import threading
 import logging
 from logging.handlers import RotatingFileHandler
-from flask import Flask, render_template, request, jsonify, send_from_directory, redirect, session
+from flask import Flask, render_template, request, jsonify, send_from_directory, redirect, session, Response
 from werkzeug.utils import secure_filename
 from datetime import datetime
 from dotenv import load_dotenv
@@ -175,6 +175,15 @@ ADMIN_PASSWORD_HASH = os.environ.get('ADMIN_PASSWORD_HASH')
 if not ADMIN_PASSWORD_HASH:
     ADMIN_PASSWORD_HASH = generate_password_hash(os.urandom(32).hex())
     app.logger.warning('ADMIN_PASSWORD_HASH is not set; admin login is disabled until configured.')
+
+# Optional read-only viewer password (family access). If unset, only the
+# admin password works. Viewers can browse the timeline and media but get
+# no admin/edit/API-write permissions.
+VIEWER_PASSWORD_HASH = os.environ.get('VIEWER_PASSWORD_HASH') or None
+
+def is_logged_in():
+    """True for admin or viewer sessions."""
+    return bool(session.get('auth')) or session.get('role') == 'viewer'
 
 ALLOWED_EXT = {'png','jpg','jpeg','gif','mp4','webm','mov','heic','heif'}
 VIDEO_EXT = {'mp4','webm','mov'}
@@ -768,6 +777,9 @@ def save_uploaded_files(eid, files):
 
 @app.route('/')
 def timeline():
+    # Private site: browsing requires login (admin or viewer).
+    if not is_logged_in():
+        return redirect('/login')
     # Paginate so the page stays fast as the diary grows over the years.
     page = max(1, request.args.get('page', 1, type=int))
     per_page = min(100, max(1, request.args.get('per_page', 50, type=int)))
@@ -787,7 +799,8 @@ def timeline():
             media_by_entry.setdefault(m['entry_id'], []).append(m)
     result = [{'entry': e, 'media': media_by_entry.get(e['id'], [])} for e in entries]
     db.close()
-    return render_template('timeline.html', entries=result, logged_in=session.get('auth'),
+    return render_template('timeline.html', entries=result, logged_in=is_logged_in(),
+                           is_admin=bool(session.get('auth')),
                            page=page, per_page=per_page, total_pages=total_pages, total_entries=total)
 
 @app.route('/login', methods=['GET','POST'])
@@ -809,13 +822,23 @@ def login():
         
         password = request.form.get('password', '')
         if check_password_hash(ADMIN_PASSWORD_HASH, password):
-            # Successful login - clear attempts
+            # Successful admin login - clear attempts
             clear_login_attempts(ip)
             session.clear()  # Rotate session to prevent session fixation
             session['auth'] = True
+            session['role'] = 'admin'
             session.permanent = True  # Session expires after 30 days by default
-            app.logger.info(f'Successful login from {ip}')
+            app.logger.info(f'Successful admin login from {ip}')
             return redirect('/admin')
+        
+        if VIEWER_PASSWORD_HASH and check_password_hash(VIEWER_PASSWORD_HASH, password):
+            # Successful viewer login - read-only access, no admin rights
+            clear_login_attempts(ip)
+            session.clear()
+            session['role'] = 'viewer'
+            session.permanent = True
+            app.logger.info(f'Successful viewer login from {ip}')
+            return redirect('/')
         
         # Failed login - record attempt
         record_failed_login(ip)
@@ -1136,7 +1159,14 @@ def delete_entry(eid):
 
 @app.route('/uploads/<path:fn>')
 def serve_upload(fn):
+    if not is_logged_in():
+        return redirect('/login')
     return send_from_directory(app.config['UPLOAD_FOLDER'], fn)
+
+@app.route('/robots.txt')
+def robots():
+    # Keep the private diary out of search engines (paired with X-Robots-Tag).
+    return Response('User-agent: *\nDisallow: /\n', mimetype='text/plain')
 
 @app.after_request
 def add_security_headers(response):
@@ -1145,6 +1175,8 @@ def add_security_headers(response):
     response.headers['X-Frame-Options'] = 'SAMEORIGIN'
     response.headers['X-XSS-Protection'] = '1; mode=block'
     response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
+    # Private site: never index anything (pages, uploads, API)
+    response.headers['X-Robots-Tag'] = 'noindex, nofollow, noarchive'
     
     # Content Security Policy
     csp = (

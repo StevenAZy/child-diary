@@ -389,6 +389,13 @@ ADMIN_PASSWORD_HASH=生成的哈希值
 ```
 然后重启服务：`sudo systemctl restart child-diary`
 
+可选：为家人设置只读访客密码（可浏览时间线和媒体，不能编辑/删除）：
+
+```bash
+python3 -c "from werkzeug.security import generate_password_hash; print(generate_password_hash('访客密码'))"
+# 将哈希填入 .env 的 VIEWER_PASSWORD_HASH，重启服务
+```
+
 ### 查看日志
 
 ```bash

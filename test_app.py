@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # The app ships without a default admin password, so set one for the test suite.
 from werkzeug.security import generate_password_hash
 os.environ['ADMIN_PASSWORD_HASH'] = generate_password_hash('test-password')
+os.environ['VIEWER_PASSWORD_HASH'] = generate_password_hash('viewer-password')
 os.environ['SECRET_KEY'] = 'test-secret-key'
 
 from app import app, init_db, get_db, validate_file_content, allowed_file
@@ -164,7 +165,10 @@ class TestRoutes(BaseTestCase):
     """Test application routes."""
     
     def test_index_page(self):
-        """Test index page loads."""
+        """Index requires login; loads for logged-in users."""
+        response = self.app.get('/')
+        self.assertEqual(response.status_code, 302)  # private site -> /login
+        self.login()
         response = self.app.get('/')
         self.assertEqual(response.status_code, 200)
         self.assertIn('小宝的成长日记', response.data.decode())
@@ -905,6 +909,72 @@ class TestPreserveOriginals(BaseTestCase):
         self.assertEqual(del_resp.status_code, 200)
         self.assertFalse(os.path.exists(orig))
         self.assertFalse(os.path.exists(os.path.join(self.upload_dir, row['filepath'])))
+
+
+class TestViewerRole(BaseTestCase):
+    """Read-only viewer role: browse yes, admin no; site-wide noindex."""
+
+    def test_anonymous_redirected(self):
+        self.assertEqual(self.app.get('/').status_code, 302)
+        self.assertEqual(self.app.get('/uploads/1/x.jpg').status_code, 302)
+
+    def test_viewer_can_browse(self):
+        self.login('viewer-password')
+        self.assertEqual(self.app.get('/').status_code, 200)
+        page = self.app.get('/').data.decode()
+        self.assertNotIn('写日记', page)      # no admin nav
+        self.assertNotIn('<div class="card-actions">', page)  # no edit/delete buttons
+        self.assertIn('退出', page)
+
+    def test_viewer_cannot_admin(self):
+        self.login('viewer-password')
+        self.assertEqual(self.app.get('/admin').status_code, 302)
+        self.assertEqual(self.app.get('/edit/1').status_code, 302)
+
+    def test_viewer_cannot_write_api(self):
+        self.login('viewer-password')
+        resp = self.app.post('/api/entries', data={'title': 't', 'content': 'c'})
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(self.app.delete('/api/entries/1').status_code, 401)
+        self.assertEqual(self.app.put('/api/entries/1', json={}).status_code, 401)
+
+    def test_viewer_can_fetch_uploads(self):
+        self.login()  # admin creates content
+        resp = self.create_entry(title='T', content='C')
+        eid = resp.get_json()['id']
+        # place a file directly for serving test
+        edir = os.path.join(self.upload_dir, str(eid))
+        os.makedirs(edir, exist_ok=True)
+        with open(os.path.join(edir, 'p.jpg'), 'wb') as f:
+            f.write(b'\xff\xd8\xff\xe0testdata')
+        # fresh client with its own session, logged in as viewer
+        viewer = app.test_client()
+        r = viewer.get('/login')
+        import re
+        token = re.search(b'name="csrf_token" value="([^"]+)"', r.data).group(1).decode()
+        viewer.post('/login', data={'password': 'viewer-password', 'csrf_token': token})
+        self.assertEqual(viewer.get(f'/uploads/{eid}/p.jpg').status_code, 200)
+
+    def test_admin_still_full_access(self):
+        self.login()
+        self.assertEqual(self.app.get('/admin').status_code, 200)
+        page = self.app.get('/').data.decode()
+        self.assertIn('写日记', page)
+
+    def test_viewer_disabled_when_unset(self):
+        from unittest.mock import patch
+        with patch('app.VIEWER_PASSWORD_HASH', None):
+            resp = self.login('viewer-password')
+            self.assertIn('密码错误', resp.data.decode())
+
+    def test_noindex_headers_and_robots(self):
+        self.login('viewer-password')
+        for path in ('/', '/login'):
+            resp = self.app.get(path)
+            self.assertIn('noindex', resp.headers.get('X-Robots-Tag', ''))
+        robots = self.app.get('/robots.txt')
+        self.assertEqual(robots.status_code, 200)
+        self.assertIn('Disallow: /', robots.data.decode())
 
 
 if __name__ == '__main__':
