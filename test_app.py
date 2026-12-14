@@ -977,5 +977,32 @@ class TestViewerRole(BaseTestCase):
         self.assertIn('Disallow: /', robots.data.decode())
 
 
+class TestSharedJs(BaseTestCase):
+    """Shared upload.js is served and referenced by both pages."""
+
+    def test_upload_js_served(self):
+        resp = self.app.get('/static/upload.js')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.data.decode()
+        for fn in ('createFileQueue', 'initDropZone', 'uploadWithProgress', 'processImage'):
+            self.assertIn(fn, body)
+
+    def test_admin_references_shared_js(self):
+        self.login()
+        page = self.app.get('/admin').data.decode()
+        self.assertIn('src="/static/upload.js"', page)
+        self.assertIn('createFileQueue', page)
+        self.assertNotIn('function compressImage', page)  # moved out
+
+    def test_edit_references_shared_js(self):
+        self.login()
+        resp = self.create_entry(title='T', content='C')
+        eid = resp.get_json()['id']
+        page = self.app.get(f'/edit/{eid}').data.decode()
+        self.assertIn('src="/static/upload.js"', page)
+        self.assertIn('createFileQueue', page)
+        self.assertNotIn('function compressImage', page)
+
+
 if __name__ == '__main__':
     unittest_main()
