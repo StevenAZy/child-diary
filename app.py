@@ -700,6 +700,16 @@ def save_uploaded_files(eid, files):
             app.logger.error(f'File validation error: {e}')
             # Continue processing if validation fails
         
+        # Preserve the untouched original before lossy conversion/compression.
+        # Kept under uploads/<eid>/originals/ (removed with the entry/media).
+        if ext in {'jpg', 'jpeg', 'png', 'gif', 'heic', 'heif'}:
+            orig_dir = os.path.join(edir, 'originals')
+            try:
+                os.makedirs(orig_dir, exist_ok=True)
+                shutil.copy2(fpath, os.path.join(orig_dir, new_fn))
+            except Exception as e:
+                app.logger.error(f'Failed to preserve original {new_fn}: {e}')
+        
         if ext in {'heic','heif'}:
             result = convert_heic(fpath)
             if result:
@@ -1058,6 +1068,16 @@ def delete_media(mid):
                         os.remove(fpath)
                     except Exception as e:
                         app.logger.error(f'Error deleting file {fpath}: {e}')
+            # Remove preserved original (extension may differ, e.g. HEIC->JPG)
+            import glob
+            eid_dir = os.path.dirname(m['filepath'])
+            base_name = os.path.basename(base)
+            for orig in glob.glob(os.path.join(app.config['UPLOAD_FOLDER'],
+                                               eid_dir, 'originals', base_name + '.*')):
+                try:
+                    os.remove(orig)
+                except Exception as e:
+                    app.logger.error(f'Error deleting original {orig}: {e}')
             db.execute('DELETE FROM media WHERE id=?', (mid,))
             db.commit()
     except Exception as e:
