@@ -96,7 +96,7 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
 <body>
 <div class="nav">
   {% if logged_in %}
-    <a href="/admin">写日记</a><span style="color:#ddd;margin:0 4px">·</span><a href="/logout">退出</a>
+    <a href="/admin">写日记</a><span style="color:#ddd;margin:0 4px">·</span><form method="post" action="/logout" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" style="background:none;border:none;padding:0;font:inherit;color:inherit;cursor:pointer;text-decoration:underline">退出</button></form>
   {% else %}
     <a href="/login">管理</a>
   {% endif %}

@@ -657,5 +657,38 @@ class TestRateLimit(BaseTestCase):
         self.assertEqual(count, 0)
 
 
+class TestSessionCsrf(BaseTestCase):
+    """Logout CSRF protection and Secure cookie flag."""
+
+    def test_logout_get_not_allowed(self):
+        self.assertEqual(self.app.get('/logout').status_code, 405)
+
+    def test_logout_post_without_csrf_rejected(self):
+        self.login()
+        self.assertEqual(self.app.post('/logout').status_code, 403)
+        # still logged in
+        self.assertEqual(self.app.get('/admin').status_code, 200)
+
+    def test_logout_post_with_csrf_works(self):
+        import re
+        self.login()
+        page = self.app.get('/').data.decode()
+        match = re.search(r'name="csrf_token" value="([^"]+)"', page)
+        self.assertIsNotNone(match)
+        resp = self.app.post('/logout', data={'csrf_token': match.group(1)})
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(self.app.get('/admin').status_code, 302)  # back to login
+
+    def test_secure_cookie_flag(self):
+        old = app.config['SESSION_COOKIE_SECURE']
+        try:
+            app.config['SESSION_COOKIE_SECURE'] = True
+            resp = self.app.get('/login')
+            cookie = resp.headers.get('Set-Cookie', '')
+            self.assertIn('Secure', cookie)
+        finally:
+            app.config['SESSION_COOKIE_SECURE'] = old
+
+
 if __name__ == '__main__':
     unittest_main()
