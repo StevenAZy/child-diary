@@ -429,5 +429,182 @@ class TestExifDateExtraction(BaseTestCase):
         self.assertTrue(result is None or isinstance(result, str))
 
 
+class TestVideoConversion(BaseTestCase):
+    """Video conversion status machine: pending -> ready | failed, restart recovery."""
+
+    MOV_BYTES = b'\x00\x00\x00\x14ftypqt  ' + b'\x00' * 24  # valid 'ftyp qt  ' header
+
+    def _make_entry(self):
+        db = get_db()
+        cur = db.execute("INSERT INTO entries (title,content,entry_date) VALUES ('t','c','2024-01-01')")
+        eid = cur.lastrowid
+        db.commit(); db.close()
+        return eid
+
+    def _add_media(self, eid, filepath, status='pending'):
+        db = get_db()
+        cur = db.execute('INSERT INTO media (entry_id,filename,filepath,media_type,poster,status) '
+                         'VALUES (?,?,?,?,?,?)', (eid, 'v.mov', filepath, 'video', '', status))
+        mid = cur.lastrowid
+        db.commit(); db.close()
+        return mid
+
+    def _media_row(self, mid):
+        db = get_db()
+        row = db.execute('SELECT * FROM media WHERE id=?', (mid,)).fetchone()
+        db.close()
+        return row
+
+    def test_status_column_defaults_ready(self):
+        eid = self._make_entry()
+        db = get_db()
+        cur = db.execute('INSERT INTO media (entry_id,filename,filepath,media_type) '
+                         'VALUES (?,?,?,?)', (eid, 'a.jpg', f'{eid}/a.jpg', 'image'))
+        mid = cur.lastrowid
+        db.commit(); db.close()
+        self.assertEqual(self._media_row(mid)['status'], 'ready')
+
+    def test_migration_adds_status_to_old_schema(self):
+        """init_db migrates pre-existing databases without status column."""
+        fd, old_path = tempfile.mkstemp(suffix='.db')
+        os.close(fd)
+        self.addCleanup(os.remove, old_path)
+        conn = sqlite3.connect(old_path)
+        conn.execute('''CREATE TABLE media (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entry_id INTEGER NOT NULL, filename TEXT NOT NULL,
+            filepath TEXT NOT NULL, media_type TEXT NOT NULL,
+            poster TEXT DEFAULT '')''')
+        conn.execute("INSERT INTO media (entry_id,filename,filepath,media_type) VALUES (1,'v','1/v.mov','video')")
+        conn.commit(); conn.close()
+        old_db = app.config['DATABASE']
+        app.config['DATABASE'] = old_path
+        try:
+            init_db()
+            conn = sqlite3.connect(old_path)
+            cols = [r[1] for r in conn.execute('PRAGMA table_info(media)')]
+            status = conn.execute('SELECT status FROM media').fetchone()[0]
+            conn.close()
+            self.assertIn('status', cols)
+            self.assertEqual(status, 'ready')
+        finally:
+            app.config['DATABASE'] = old_db
+
+    def test_mov_upload_marks_pending_pointing_at_original(self):
+        """MOV upload inserts a pending row whose filepath exists on disk."""
+        from io import BytesIO
+        from unittest.mock import patch
+        self.login()
+        with patch('app.convert_video_async'):
+            resp = self.create_entry_with_file('clip.mov', BytesIO(self.MOV_BYTES))
+        self.assertEqual(resp.status_code, 200)
+        eid = resp.get_json()['id']
+        db = get_db()
+        row = db.execute('SELECT * FROM media WHERE entry_id=?', (eid,)).fetchone()
+        db.close()
+        self.assertEqual(row['status'], 'pending')
+        self.assertTrue(row['filepath'].endswith('.mov'))
+        self.assertTrue(os.path.exists(os.path.join(self.upload_dir, row['filepath'])))
+
+    def create_entry_with_file(self, filename, stream):
+        response = self.app.get('/admin')
+        import re
+        match = re.search(b'id="csrfToken" value="([^"]+)"', response.data)
+        csrf_token = match.group(1).decode() if match else 'test-csrf-token'
+        return self.app.post('/api/entries', data={
+            'title': 'T', 'content': 'C', 'entry_date': '2024-01-01',
+            'csrf_token': csrf_token, 'media': (stream, filename)
+        }, content_type='multipart/form-data')
+
+    def test_convert_success_updates_record(self):
+        from unittest.mock import patch
+        eid = self._make_entry()
+        edir = os.path.join(self.upload_dir, str(eid))
+        os.makedirs(edir, exist_ok=True)
+        src = os.path.join(edir, 'v.mov')
+        mp4 = os.path.join(edir, 'v.mp4')
+        with open(src, 'wb') as f:
+            f.write(self.MOV_BYTES)
+        mid = self._add_media(eid, f'{eid}/v.mov')
+
+        def fake_convert(s, m):
+            open(m, 'wb').write(b'mp4data')
+            os.remove(s)
+            return True
+
+        with patch('app.convert_video', side_effect=fake_convert), \
+             patch('app.generate_thumb', return_value=False):
+            from app import convert_video_async
+            convert_video_async(src, mp4, self.db_path, mid)
+        row = self._media_row(mid)
+        self.assertEqual(row['status'], 'ready')
+        self.assertEqual(row['filepath'], f'{eid}/v.mp4')
+        self.assertFalse(os.path.exists(src))
+
+    def test_convert_failure_keeps_original(self):
+        from unittest.mock import patch
+        eid = self._make_entry()
+        edir = os.path.join(self.upload_dir, str(eid))
+        os.makedirs(edir, exist_ok=True)
+        src = os.path.join(edir, 'v.mov')
+        with open(src, 'wb') as f:
+            f.write(self.MOV_BYTES)
+        mid = self._add_media(eid, f'{eid}/v.mov')
+        with patch('app.convert_video', return_value=False):
+            from app import convert_video_async
+            convert_video_async(src, os.path.join(edir, 'v.mp4'), self.db_path, mid)
+        row = self._media_row(mid)
+        self.assertEqual(row['status'], 'failed')
+        self.assertEqual(row['filepath'], f'{eid}/v.mov')  # still points at a real file
+        self.assertTrue(os.path.exists(src))
+
+    def test_recovery_requeues_pending_with_source(self):
+        from unittest.mock import patch
+        from app import recover_pending_conversions
+        eid = self._make_entry()
+        edir = os.path.join(self.upload_dir, str(eid))
+        os.makedirs(edir, exist_ok=True)
+        with open(os.path.join(edir, 'v.mov'), 'wb') as f:
+            f.write(self.MOV_BYTES)
+        mid = self._add_media(eid, f'{eid}/v.mov')
+
+        class SyncThread:
+            def __init__(self, target=None, args=(), daemon=None):
+                self.target, self.args = target, args
+            def start(self):
+                self.target(*self.args)
+
+        with patch('app.threading.Thread', SyncThread), \
+             patch('app.convert_video_async') as conv:
+            recover_pending_conversions()
+        conv.assert_called_once()
+        args = conv.call_args[0]
+        self.assertEqual(args[3], mid)
+        self.assertTrue(args[0].endswith('v.mov'))
+        self.assertTrue(args[1].endswith('v.mp4'))
+
+    def test_recovery_finalizes_when_mp4_already_exists(self):
+        from unittest.mock import patch
+        from app import recover_pending_conversions
+        eid = self._make_entry()
+        edir = os.path.join(self.upload_dir, str(eid))
+        os.makedirs(edir, exist_ok=True)
+        with open(os.path.join(edir, 'v.mp4'), 'wb') as f:
+            f.write(b'mp4data')  # src gone, mp4 present
+        mid = self._add_media(eid, f'{eid}/v.mov')
+        with patch('app.generate_thumb', return_value=False):
+            recover_pending_conversions()
+        row = self._media_row(mid)
+        self.assertEqual(row['status'], 'ready')
+        self.assertEqual(row['filepath'], f'{eid}/v.mp4')
+
+    def test_recovery_marks_failed_when_files_missing(self):
+        from app import recover_pending_conversions
+        eid = self._make_entry()
+        mid = self._add_media(eid, f'{eid}/ghost.mov')  # neither src nor mp4 exists
+        recover_pending_conversions()
+        self.assertEqual(self._media_row(mid)['status'], 'failed')
+
+
 if __name__ == '__main__':
     unittest_main()
