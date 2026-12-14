@@ -319,6 +319,18 @@ class TestDatabase(BaseTestCase):
         
         conn.close()
     
+    def test_wal_mode_and_busy_timeout(self):
+        """Connections use WAL journal mode and a busy timeout."""
+        from app import get_db
+        db = get_db()
+        try:
+            mode = db.execute('PRAGMA journal_mode').fetchone()[0]
+            timeout = db.execute('PRAGMA busy_timeout').fetchone()[0]
+            self.assertEqual(mode.lower(), 'wal')
+            self.assertGreaterEqual(timeout, 5000)
+        finally:
+            db.close()
+
     def test_database_indexes(self):
         """Test database indexes are created."""
         conn = sqlite3.connect(self.db_path)

@@ -430,11 +430,22 @@ def generate_thumbnail(src_path, thumb_path, size=400):
         app.logger.error(f'Thumbnail generation failed: {e}')
         return None
 
-def get_db():
-    db = sqlite3.connect(app.config['DATABASE'])
+def connect_db(db_path):
+    """Open a SQLite connection with safe concurrency settings.
+
+    WAL mode allows readers and writers to proceed concurrently (request
+    threads + video-conversion threads); busy_timeout avoids immediate
+    'database is locked' errors under write contention.
+    """
+    db = sqlite3.connect(db_path, timeout=10)
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA foreign_keys = ON')
+    db.execute('PRAGMA journal_mode = WAL')
+    db.execute('PRAGMA busy_timeout = 5000')
     return db
+
+def get_db():
+    return connect_db(app.config['DATABASE'])
 
 def init_db():
     db = get_db()
@@ -519,7 +530,7 @@ def extract_thumb_async(video_path):
             
             # Find the media record by filepath
             video_fn = os.path.basename(video_path)
-            db = sqlite3.connect(app.config['DATABASE'])
+            db = connect_db(app.config['DATABASE'])
             db.execute('UPDATE media SET poster=? WHERE filepath=?',
                        (poster, f'{eid}/{video_fn}'))
             db.commit()
@@ -538,7 +549,7 @@ def convert_video_async(src_path, mp4_path, db_path, media_id):
         poster = ''
         if generate_thumb(mp4_path, thumb_path):
             poster = f'{eid}/{thumb_fn}'
-        db = sqlite3.connect(db_path)
+        db = connect_db(db_path)
         db.execute('UPDATE media SET filepath=?, media_type=?, poster=? WHERE id=?',
                    (f'{eid}/{mp4_fn}', 'video', poster, media_id))
         db.commit(); db.close()
