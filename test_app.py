@@ -690,5 +690,64 @@ class TestSessionCsrf(BaseTestCase):
             app.config['SESSION_COOKIE_SECURE'] = old
 
 
+class TestEntryDateAtomic(BaseTestCase):
+    """Entry is inserted once with the final date; no placeholder rows."""
+
+    def _jpeg_bytes(self, original=None):
+        from PIL import Image
+        import io
+        img = Image.new('RGB', (20, 20), 'blue')
+        exif = img.getexif()
+        if original:
+            exif.get_ifd(0x8769)[36867] = original
+        buf = io.BytesIO()
+        img.save(buf, format='JPEG', exif=exif)
+        return buf.getvalue()
+
+    def _upload(self, data, filename='photo.jpg'):
+        from io import BytesIO
+        resp = self.app.get('/admin')
+        import re
+        match = re.search(b'id="csrfToken" value="([^"]+)"', resp.data)
+        token = match.group(1).decode() if match else ''
+        return self.app.post('/api/entries', data={
+            'title': 'T', 'content': 'C', 'entry_date': '',
+            'csrf_token': token, 'media': (BytesIO(data), filename)
+        }, content_type='multipart/form-data')
+
+    def test_no_date_uses_exif_single_insert(self):
+        self.login()
+        resp = self._upload(self._jpeg_bytes(original='2024:05:01 10:30:00'))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()['entry_date'], '2024-05-01')
+        db = get_db()
+        rows = db.execute('SELECT entry_date FROM entries').fetchall()
+        db.close()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['entry_date'], '2024-05-01')  # no 2000-01-01 placeholder
+
+    def test_no_date_without_exif_uses_today(self):
+        self.login()
+        resp = self._upload(self._jpeg_bytes())
+        self.assertEqual(resp.status_code, 200)
+        today = datetime.now().strftime('%Y-%m-%d')
+        self.assertEqual(resp.get_json()['entry_date'], today)
+
+    def test_file_saved_intact_after_stream_rewind(self):
+        """Probing the stream must not corrupt the subsequently saved file."""
+        self.login()
+        resp = self._upload(self._jpeg_bytes(original='2024:05:01 10:30:00'))
+        eid = resp.get_json()['id']
+        db = get_db()
+        row = db.execute('SELECT filepath FROM media WHERE entry_id=?', (eid,)).fetchone()
+        db.close()
+        self.assertIsNotNone(row)
+        path = os.path.join(self.upload_dir, row['filepath'])
+        self.assertTrue(os.path.exists(path))
+        from PIL import Image
+        img = Image.open(path)  # valid, decodable image
+        img.load()
+
+
 if __name__ == '__main__':
     unittest_main()

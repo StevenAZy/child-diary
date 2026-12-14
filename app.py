@@ -800,6 +800,39 @@ def edit_page(eid):
     db.close()
     return render_template('edit.html', entry=entry, media=media)
 
+def extract_dates_from_uploads(files):
+    """Extract capture dates from uploaded files without creating an entry.
+
+    Each file is saved to a temp file for probing, then its stream is
+    rewound so save_uploaded_files() can persist it afterwards.
+    """
+    import tempfile
+    dates = []
+    for f in files:
+        if not f or not f.filename or not allowed_file(f.filename):
+            continue
+        fn = secure_filename(f.filename)
+        if not fn:
+            continue
+        ext = fn.rsplit('.', 1)[1].lower()
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=f'.{ext}')
+        try:
+            f.save(tmp.name)
+            d = extract_media_date(tmp.name, ext)
+            if d:
+                dates.append(d)
+        finally:
+            tmp.close()
+            try:
+                os.remove(tmp.name)
+            except OSError:
+                pass
+        try:
+            f.stream.seek(0)
+        except Exception:
+            pass
+    return dates
+
 @app.route('/api/entries', methods=['POST'])
 def create_entry():
     if not session.get('auth'):
@@ -823,47 +856,17 @@ def create_entry():
     if len(content) > 100000:
         return jsonify({'error':'内容过长（最多100000字）'}), 400
     
-    # Save files first to extract dates
     files = request.files.getlist('media')
     
-    # If no date provided, try to extract from files
+    # If no date provided, extract from files BEFORE inserting the entry so
+    # it is never published with a placeholder date (and no half-created
+    # entry is left behind if something fails).
     if not entry_date and files:
-        # Create a temporary entry to save files
-        db = get_db()
-        try:
-            cur = db.execute('INSERT INTO entries (title,content,entry_date) VALUES (?,?,?)',
-                             (title, content, '2000-01-01'))  # Temporary date
-            eid = cur.lastrowid
-            db.commit()
-        except Exception as e:
-            app.logger.error(f'Database error creating entry: {e}')
-            return jsonify({'error':'数据库错误'}), 500
-        finally:
-            db.close()
-        
-        # Save files and extract dates
-        count, extracted_date = save_uploaded_files(eid, files)
-        
-        # Use extracted date if available, otherwise use today
-        if extracted_date:
-            entry_date = extracted_date
-            app.logger.info(f'Using extracted date: {extracted_date}')
-        else:
-            entry_date = datetime.now().strftime('%Y-%m-%d')
-        
-        # Update the entry with the correct date
-        db = get_db()
-        try:
-            db.execute('UPDATE entries SET entry_date=? WHERE id=?', (entry_date, eid))
-            db.commit()
-        except Exception as e:
-            app.logger.error(f'Database error updating entry date: {e}')
-        finally:
-            db.close()
-        
-        return jsonify({'id':eid, 'success':True, 'entry_date':entry_date})
+        dates = extract_dates_from_uploads(files)
+        if dates:
+            entry_date = min(dates)
+            app.logger.info(f'Using extracted date: {entry_date}')
     
-    # If date provided or no files, proceed normally
     if not entry_date:
         entry_date = datetime.now().strftime('%Y-%m-%d')
     
