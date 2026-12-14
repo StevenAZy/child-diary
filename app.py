@@ -118,12 +118,39 @@ def validate_csrf():
         return request_token == token
     return True
 
-# Rate limiting for login attempts
-from collections import defaultdict
+# Rate limiting for login attempts, persisted in SQLite so limits apply
+# across gunicorn workers and survive restarts. Expired rows are purged on
+# every check, so the table cannot grow unbounded.
 import time
-login_attempts = defaultdict(list)  # IP -> list of attempt timestamps
 MAX_LOGIN_ATTEMPTS = 5
 LOGIN_BLOCK_TIME = 300  # 5 minutes
+
+def is_rate_limited(ip):
+    now = time.time()
+    db = get_db()
+    try:
+        db.execute('DELETE FROM login_attempts WHERE ts < ?', (now - LOGIN_BLOCK_TIME,))
+        count = db.execute('SELECT COUNT(*) FROM login_attempts WHERE ip=?', (ip,)).fetchone()[0]
+        db.commit()
+        return count >= MAX_LOGIN_ATTEMPTS
+    finally:
+        db.close()
+
+def record_failed_login(ip):
+    db = get_db()
+    try:
+        db.execute('INSERT INTO login_attempts (ip, ts) VALUES (?,?)', (ip, time.time()))
+        db.commit()
+    finally:
+        db.close()
+
+def clear_login_attempts(ip):
+    db = get_db()
+    try:
+        db.execute('DELETE FROM login_attempts WHERE ip=?', (ip,))
+        db.commit()
+    finally:
+        db.close()
 
 # Password hashing (use werkzeug.security)
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -466,6 +493,12 @@ def init_db():
     db.execute('CREATE INDEX IF NOT EXISTS idx_media_entry_id ON media(entry_id)')
     db.execute('CREATE INDEX IF NOT EXISTS idx_media_filepath ON media(filepath)')
     
+    # Login rate limiting (shared across workers/processes)
+    db.execute('''CREATE TABLE IF NOT EXISTS login_attempts (
+        ip TEXT NOT NULL, ts REAL NOT NULL
+    )''')
+    db.execute('CREATE INDEX IF NOT EXISTS idx_login_attempts_ip ON login_attempts(ip)')
+    
     db.commit(); db.close()
 
 def convert_heic(src_path):
@@ -705,13 +738,9 @@ def timeline():
 @app.route('/login', methods=['GET','POST'])
 def login():
     if request.method == 'POST':
-        # Rate limiting
+        # Rate limiting (persisted, shared across workers)
         ip = request.remote_addr
-        now = time.time()
-        # Clean old attempts
-        login_attempts[ip] = [t for t in login_attempts[ip] if now - t < LOGIN_BLOCK_TIME]
-        
-        if len(login_attempts[ip]) >= MAX_LOGIN_ATTEMPTS:
+        if is_rate_limited(ip):
             app.logger.warning(f'Rate limited login attempt from {ip}')
             return render_template('login.html', error='登录尝试过多，请稍后再试')
         
@@ -729,7 +758,7 @@ def login():
         password = request.form.get('password', '')
         if check_password_hash(ADMIN_PASSWORD_HASH, password):
             # Successful login - clear attempts
-            login_attempts.pop(ip, None)
+            clear_login_attempts(ip)
             session.clear()  # Rotate session to prevent session fixation
             session['auth'] = True
             session.permanent = True  # Session expires after 30 days by default
@@ -737,7 +766,7 @@ def login():
             return redirect('/admin')
         
         # Failed login - record attempt
-        login_attempts[ip].append(now)
+        record_failed_login(ip)
         app.logger.warning(f'Failed login attempt from {ip}')
         return render_template('login.html', error='密码错误')
     return render_template('login.html')
