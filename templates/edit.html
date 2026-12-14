@@ -84,7 +84,7 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
           {% else %}
             <img src="/uploads/{{ m.filepath }}" alt="{{ m.filename }}" loading="lazy">
           {% endif %}
-          <button class="del" onclick="delMedia({{ m.id }})" title="删除">×</button>
+          <button class="del" data-mid="{{ m.id }}" title="删除">×</button>
         </div>
         {% endfor %}
       </div>
@@ -102,11 +102,18 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
       <div class="preview" id="preview"></div>
       <div id="progressWrap" class="progress"><div id="progressBar" class="bar"></div></div>
     </div>
-    <button class="btn" id="saveBtn" onclick="save()">保存修改</button>
+    <button class="btn" id="saveBtn">保存修改</button>
   </div>
 </div>
-<script src="/static/upload.js"></script>
-<script>
+<script src="/static/upload.js" nonce="{{ csp_nonce() }}">
+// CSP-safe event wiring (no inline onclick)
+document.getElementById('saveBtn').addEventListener('click', save);
+document.addEventListener('click', e => {
+  const b = e.target.closest('button.del');
+  if (b) delMedia(b.dataset.mid);
+});
+</script>
+<script nonce="{{ csp_nonce() }}">
 const eid={{ entry.id }};
 const pw=document.getElementById('progressWrap'),pb=document.getElementById('progressBar');
 const queue=createFileQueue({});

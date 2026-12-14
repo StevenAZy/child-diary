@@ -33,7 +33,7 @@ a:hover{color:#e8776f}
   </form>
   <a href="/">返回首页</a>
 </div>
-<script>
+<script nonce="{{ csp_nonce() }}">
 // Prevent multiple form submissions
 let submitting = false;
 document.getElementById('loginForm').addEventListener('submit', function(e) {
