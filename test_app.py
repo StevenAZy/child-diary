@@ -21,7 +21,7 @@ from werkzeug.security import generate_password_hash
 os.environ['ADMIN_PASSWORD_HASH'] = generate_password_hash('test-password')
 os.environ['SECRET_KEY'] = 'test-secret-key'
 
-from app import app, init_db, get_db, sanitize_content, validate_file_content, allowed_file
+from app import app, init_db, get_db, validate_file_content, allowed_file
 
 class TestConfig:
     """Test configuration."""
@@ -87,28 +87,47 @@ class BaseTestCase(TestCase):
             'csrf_token': csrf_token
         }, content_type='multipart/form-data')
 
-class TestSanitization(BaseTestCase):
-    """Test content sanitization."""
-    
-    def test_sanitize_script_tags(self):
-        """Test that script tags are removed."""
+class TestOutputEscaping(BaseTestCase):
+    """XSS must be prevented by output escaping, not input sanitization."""
+
+    def test_script_tag_escaped_in_timeline(self):
+        """Stored script tags render escaped, never executable."""
+        self.login()
         malicious = '<script>alert("xss")</script>Hello'
-        result = sanitize_content(malicious)
-        self.assertNotIn('<script>', result)
-        self.assertIn('Hello', result)
-    
-    def test_sanitize_event_handlers(self):
-        """Test that event handlers are removed."""
-        malicious = '<img src="x" onerror="alert(1)">'
-        result = sanitize_content(malicious)
-        self.assertNotIn('onerror', result)
-    
-    def test_sanitize_safe_content(self):
-        """Test that safe content is preserved."""
-        safe = '<b>Bold</b> and <i>italic</i> text'
-        result = sanitize_content(safe)
-        self.assertIn('<b>', result)
-        self.assertIn('<i>', result)
+        resp = self.create_entry(title='T', content=malicious)
+        self.assertEqual(resp.status_code, 200)
+        page = self.app.get('/').data.decode()
+        self.assertNotIn('<script>alert', page)
+        self.assertIn('&lt;script&gt;', page)
+
+    def test_event_handler_escaped_in_timeline(self):
+        """Event-handler payloads render escaped."""
+        self.login()
+        resp = self.create_entry(title='T', content='<img src="x" onerror="alert(1)">')
+        self.assertEqual(resp.status_code, 200)
+        page = self.app.get('/').data.decode()
+        self.assertNotIn('onerror="alert(1)"', page)
+        self.assertIn('&lt;img', page)
+
+    def test_legitimate_angle_brackets_preserved(self):
+        """Normal text with angle brackets is stored verbatim (no data loss)."""
+        self.login()
+        text = '宝宝今天说 "1 < 2"，还写了 <3 符号'
+        resp = self.create_entry(title='T', content=text)
+        self.assertEqual(resp.status_code, 200)
+        db = get_db()
+        row = db.execute('SELECT content FROM entries').fetchone()
+        db.close()
+        self.assertEqual(row['content'], text)
+
+    def test_title_escaped_in_timeline(self):
+        """Titles are autoescaped too."""
+        self.login()
+        resp = self.create_entry(title='<b>bold</b>', content='c')
+        self.assertEqual(resp.status_code, 200)
+        page = self.app.get('/').data.decode()
+        self.assertNotIn('<h3><b>bold</b></h3>', page)
+        self.assertIn('&lt;b&gt;', page)
 
 class TestFileValidation(BaseTestCase):
     """Test file validation."""
