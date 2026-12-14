@@ -84,7 +84,7 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
           {% else %}
             <img src="/uploads/{{ m.filepath }}" alt="{{ m.filename }}" loading="lazy">
           {% endif %}
-          <button class="del" onclick="delMedia({{ m.id }})" title="删除">×</button>
+          <button class="del" data-mid="{{ m.id }}" title="删除">×</button>
         </div>
         {% endfor %}
       </div>
@@ -102,98 +102,22 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
       <div class="preview" id="preview"></div>
       <div id="progressWrap" class="progress"><div id="progressBar" class="bar"></div></div>
     </div>
-    <button class="btn" id="saveBtn" onclick="save()">保存修改</button>
+    <button class="btn" id="saveBtn">保存修改</button>
   </div>
 </div>
-<script>
+<script src="/static/upload.js" nonce="{{ csp_nonce() }}">
+// CSP-safe event wiring (no inline onclick)
+document.getElementById('saveBtn').addEventListener('click', save);
+document.addEventListener('click', e => {
+  const b = e.target.closest('button.del');
+  if (b) delMedia(b.dataset.mid);
+});
+</script>
+<script nonce="{{ csp_nonce() }}">
 const eid={{ entry.id }};
-let newFiles=[],processing=false;
-const fi=document.getElementById('fileInput'),dz=document.getElementById('dropZone'),pv=document.getElementById('preview');
-const st=document.getElementById('status');
 const pw=document.getElementById('progressWrap'),pb=document.getElementById('progressBar');
-
-dz.addEventListener('click',()=>fi.click());
-dz.addEventListener('dragover',e=>{e.preventDefault();dz.classList.add('dragover')});
-dz.addEventListener('dragleave',()=>dz.classList.remove('dragover'));
-dz.addEventListener('drop',e=>{e.preventDefault();dz.classList.remove('dragover');addAll(e.dataTransfer.files)});
-fi.addEventListener('change',()=>addAll(fi.files));
-
-function fmtSize(b){
-  if(b<1024)return b+'B';
-  if(b<1048576)return (b/1024).toFixed(0)+'KB';
-  return (b/1048576).toFixed(1)+'MB';
-}
-
-async function addAll(fList){
-  if(processing)return;
-  processing=true;
-  const total=fList.length;let done=0;
-  for(const f of fList){
-    done++;
-    if(f.type.startsWith('video/')&&f.size>100*1024*1024){
-      show('视频太大('+fmtSize(f.size)+')，最大 100MB','err');continue;
-    }
-    if(f.type.startsWith('image/')){
-      st.textContent='压缩图片 '+done+'/'+total+'...';
-      const processed=await processImage(f).catch(()=>f);
-      newFiles.push(processed);
-    }else{
-      newFiles.push(f);
-    }
-  }
-  st.textContent='';
-  processing=false;
-  render();
-}
-
-function processImage(file){
-  const name=file.name.toLowerCase();
-  if(name.endsWith('.heic')||name.endsWith('.heif'))return compressHEIC(file).catch(()=>file);
-  if(file.type.startsWith('image/'))return compressImage(file).catch(()=>file);
-  return Promise.resolve(file);
-}
-
-function compressHEIC(file){
-  return new Promise((resolve,reject)=>{
-    const reader=new FileReader();reader.onerror=reject;
-    reader.onload=e=>{const img=new Image();img.onerror=reject;
-      img.onload=()=>resolve(canvasToFile(img,file.name.replace(/\.[^.]+$/i,'.jpg')));img.src=e.target.result;};
-    reader.readAsDataURL(file);
-  });
-}
-
-function compressImage(file){
-  return new Promise((resolve,reject)=>{
-    const reader=new FileReader();reader.onerror=reject;
-    reader.onload=e=>{const img=new Image();img.onerror=reject;
-      img.onload=()=>resolve(canvasToFile(img,file.name.replace(/\.[^.]+$/,'.jpg')));img.src=e.target.result;};
-    reader.readAsDataURL(file);
-  });
-}
-
-function canvasToFile(img,name){
-  const MAX=2048;let w=img.width,h=img.height;
-  if(w>MAX||h>MAX){const r=Math.min(MAX/w,MAX/h);w=Math.round(w*r);h=Math.round(h*r);}
-  const c=document.createElement('canvas');c.width=w;c.height=h;
-  c.getContext('2d').drawImage(img,0,0,w,h);
-  return new Promise(resolve=>{c.toBlob(blob=>{
-    if(blob)resolve(new File([blob],name,{type:'image/jpeg'}));else resolve(file);
-  },'image/jpeg',0.82);});
-}
-
-
-function render(){
-  pv.innerHTML='';
-  newFiles.forEach((f,i)=>{
-    const d=document.createElement('div');d.className='preview-item';
-    if(f.type.startsWith('video/')||f.name.endsWith('.webm')){
-      d.innerHTML='<div class="vid"><span>🎬</span><span>'+fmtSize(f.size)+'</span></div>';
-    }else{const img=document.createElement('img');img.src=URL.createObjectURL(f);d.appendChild(img);}
-    const rb=document.createElement('button');rb.className='rm';rb.textContent='\u00d7';
-    rb.onclick=e=>{e.stopPropagation();newFiles.splice(i,1);render()};
-    d.appendChild(rb);pv.appendChild(d);
-  });
-}
+const queue=createFileQueue({});
+initDropZone(queue);
 
 async function delMedia(mid){
   if(!confirm('删除这张图片？'))return;
@@ -205,61 +129,50 @@ async function delMedia(mid){
     },
     body:JSON.stringify({csrf_token:document.getElementById('csrfToken').value})
   });
-  
   if(r.status===401||r.status===403){
     alert('登录已过期，请重新登录');
     window.location='/login';
     return;
   }
-  
   const d=await r.json();
   if(d.success){const el=document.getElementById('media-'+mid);el.style.transition='opacity 0.3s';el.style.opacity='0';setTimeout(()=>el.remove(),300);}
   else alert('删除失败：'+(d.error||''));
 }
 
 async function save(){
-  if(processing){show('请等待文件处理完成','err');return;}
+  if(queue.processing){show('请等待文件处理完成','err');return;}
   const btn=document.getElementById('saveBtn');btn.disabled=true;btn.textContent='保存中...';
   const r1=await fetch('/api/entries/'+eid,{method:'PUT',headers:{'Content-Type':'application/json','X-CSRF-Token':document.getElementById('csrfToken').value},
     body:JSON.stringify({csrf_token:document.getElementById('csrfToken').value,title:document.getElementById('title').value,content:document.getElementById('content').value,entry_date:document.getElementById('entryDate').value})});
-  
-  // Handle unauthorized response
   if(r1.status===401||r1.status===403){
     alert('登录已过期，请重新登录');
     window.location='/login';
     return;
   }
-  
   const d1=await r1.json();
   if(!d1.success){show('保存失败：'+(d1.error||''),'err');btn.disabled=false;btn.textContent='保存修改';return;}
-  if(newFiles.length>0){
-    const hasVideo=newFiles.some(f=>f.type.startsWith('video/')||f.name.endsWith('.webm'));
+  if(queue.files.length>0){
+    const hasVideo=queue.files.some(f=>f.type.startsWith('video/')||f.name.endsWith('.webm'));
     if(hasVideo){pw.style.display='block';pb.style.width='0%';btn.textContent='上传中...';}
     const fd=new FormData();
     fd.append('csrf_token',document.getElementById('csrfToken').value);
-    for(const f of newFiles)fd.append('media',f);
+    for(const f of queue.files)fd.append('media',f);
     try{
-      const xhr=new XMLHttpRequest();xhr.open('POST','/api/entries/'+eid+'/media');
-      xhr.upload.onprogress=function(e){if(e.lengthComputable&&hasVideo){const pct=Math.round(e.loaded/e.total*100);pb.style.width=pct+'%';btn.textContent='上传中 '+pct+'%';}};
-      await new Promise((resolve,reject)=>{
-        xhr.onload=function(){
-          if(xhr.status===401||xhr.status===403){
-            alert('登录已过期，请重新登录');
-            window.location='/login';
-            reject();
-            return;
-          }
-          if(xhr.status===200)resolve();else reject(new Error('上传失败'));
-        };
-        xhr.onerror=function(){reject(new Error('网络错误'));};xhr.timeout=600000;xhr.send(fd);
+      const xhr=await uploadWithProgress('/api/entries/'+eid+'/media',fd,e=>{
+        if(hasVideo){const pct=Math.round(e.loaded/e.total*100);pb.style.width=pct+'%';btn.textContent='上传中 '+pct+'%';}
       });
+      if(xhr.status===401||xhr.status===403){
+        alert('登录已过期，请重新登录');
+        window.location='/login';
+        return;
+      }
+      if(xhr.status!==200)throw new Error('上传失败');
     }catch(err){show(err.message,'err');btn.disabled=false;btn.textContent='保存修改';pw.style.display='none';return;}
   }
-  show('保存成功！','ok');newFiles=[];render();
+  show('保存成功！','ok');queue.files=[];queue.render();
   btn.disabled=false;btn.textContent='保存修改';pw.style.display='none';
   setTimeout(()=>location.href='/',800);
 }
-function show(t,c){const m=document.getElementById('msg');m.textContent=t;m.className='msg '+c;m.style.display='block';setTimeout(()=>m.style.display='none',5000)}
 </script>
 </body>
 </html>

@@ -1,16 +1,20 @@
 import os
+import hmac
+import time
+import secrets
 import sqlite3
 import subprocess
 import shutil
 import threading
 import logging
 from logging.handlers import RotatingFileHandler
-from flask import Flask, render_template, request, jsonify, send_from_directory, redirect, session
+from flask import Flask, render_template, request, jsonify, send_from_directory, redirect, session, Response, g, has_app_context
 from werkzeug.utils import secure_filename
-from datetime import datetime
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from markupsafe import Markup, escape
 from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import generate_password_hash, check_password_hash
 
 try:
     from pillow_heif import register_heif_opener
@@ -23,8 +27,15 @@ except ImportError:
 app = Flask(__name__)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, '.env'))
-app.config['UPLOAD_FOLDER'] = os.path.join(BASE_DIR, 'uploads')
-app.config['DATABASE'] = os.path.join(BASE_DIR, 'diary.db')
+
+def _resolve_path(value, default):
+    """Resolve a configured path: absolute as-is, relative to BASE_DIR."""
+    value = (value or '').strip() or default
+    return value if os.path.isabs(value) else os.path.join(BASE_DIR, value)
+
+# Configurable via .env / environment (see .env.example)
+app.config['UPLOAD_FOLDER'] = _resolve_path(os.environ.get('UPLOAD_FOLDER'), 'uploads')
+app.config['DATABASE'] = _resolve_path(os.environ.get('DATABASE_PATH'), 'diary.db')
 app.config['MAX_CONTENT_LENGTH'] = 500 * 1024 * 1024
 
 # When running behind a reverse proxy (e.g. Cloudflare Tunnel), trust its
@@ -59,10 +70,12 @@ def get_or_create_secret_key():
 app.secret_key = get_or_create_secret_key()
 
 # Session configuration
-from datetime import timedelta
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=30)
 app.config['SESSION_COOKIE_HTTPONLY'] = True  # Prevent JavaScript access
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'  # CSRF protection
+# Behind an HTTPS reverse proxy (TRUST_PROXY), mark the cookie Secure so it
+# is never sent over plain HTTP. Left off for local HTTP development.
+app.config['SESSION_COOKIE_SECURE'] = bool(os.environ.get('TRUST_PROXY'))
 
 # Configure logging
 log_file = os.path.join(BASE_DIR, 'app.log')
@@ -86,6 +99,16 @@ def generate_csrf_token():
     return session['csrf_token']
 
 app.jinja_env.globals['csrf_token'] = generate_csrf_token
+
+# Per-request CSP nonce: inline scripts must carry nonce="{{ csp_nonce() }}"
+@app.before_request
+def _set_csp_nonce():
+    g.csp_nonce = secrets.token_urlsafe(16)
+
+def csp_nonce():
+    return getattr(g, 'csp_nonce', '')
+
+app.jinja_env.globals['csp_nonce'] = csp_nonce
 
 def nl2br(value):
     """Escape HTML and turn newlines into <br> for safe display."""
@@ -115,18 +138,45 @@ def validate_csrf():
         if not request_token:
             request_token = request.headers.get('X-CSRF-Token')
         
-        return request_token == token
+        if not request_token:
+            return False
+        return hmac.compare_digest(request_token, token)
     return True
 
-# Rate limiting for login attempts
-from collections import defaultdict
-import time
-login_attempts = defaultdict(list)  # IP -> list of attempt timestamps
+# Rate limiting for login attempts, persisted in SQLite so limits apply
+# across gunicorn workers and survive restarts. Expired rows are purged on
+# every check, so the table cannot grow unbounded.
 MAX_LOGIN_ATTEMPTS = 5
 LOGIN_BLOCK_TIME = 300  # 5 minutes
 
-# Password hashing (use werkzeug.security)
-from werkzeug.security import generate_password_hash, check_password_hash
+def is_rate_limited(ip):
+    now = time.time()
+    db = connect_db(app.config['DATABASE'])
+    try:
+        db.execute('DELETE FROM login_attempts WHERE ts < ?', (now - LOGIN_BLOCK_TIME,))
+        count = db.execute('SELECT COUNT(*) FROM login_attempts WHERE ip=?', (ip,)).fetchone()[0]
+        db.commit()
+        return count >= MAX_LOGIN_ATTEMPTS
+    finally:
+        db.close()
+
+def record_failed_login(ip):
+    db = connect_db(app.config['DATABASE'])
+    try:
+        db.execute('INSERT INTO login_attempts (ip, ts) VALUES (?,?)', (ip, time.time()))
+        db.commit()
+    finally:
+        db.close()
+
+def clear_login_attempts(ip):
+    db = connect_db(app.config['DATABASE'])
+    try:
+        db.execute('DELETE FROM login_attempts WHERE ip=?', (ip,))
+        db.commit()
+    finally:
+        db.close()
+
+# Password hashing uses werkzeug.security (imported at top).
 
 # Admin password hash. No default password is shipped — it must be provided via
 # ADMIN_PASSWORD_HASH (in .env or the environment). If it is missing, admin login
@@ -135,6 +185,15 @@ ADMIN_PASSWORD_HASH = os.environ.get('ADMIN_PASSWORD_HASH')
 if not ADMIN_PASSWORD_HASH:
     ADMIN_PASSWORD_HASH = generate_password_hash(os.urandom(32).hex())
     app.logger.warning('ADMIN_PASSWORD_HASH is not set; admin login is disabled until configured.')
+
+# Optional read-only viewer password (family access). If unset, only the
+# admin password works. Viewers can browse the timeline and media but get
+# no admin/edit/API-write permissions.
+VIEWER_PASSWORD_HASH = os.environ.get('VIEWER_PASSWORD_HASH') or None
+
+def is_logged_in():
+    """True for admin or viewer sessions."""
+    return bool(session.get('auth')) or session.get('role') == 'viewer'
 
 ALLOWED_EXT = {'png','jpg','jpeg','gif','mp4','webm','mov','heic','heif'}
 VIDEO_EXT = {'mp4','webm','mov'}
@@ -182,18 +241,10 @@ def validate_file_content(file_data, expected_ext):
     # Unknown extension, allow by default
     return True
 
-def sanitize_content(content):
-    """Basic content sanitization to prevent XSS"""
-    # Remove potentially dangerous HTML tags
-    import re
-    # Allow basic formatting tags but remove script/event handlers
-    content = re.sub(r'<script[^>]*>.*?</script>', '', content, flags=re.DOTALL | re.IGNORECASE)
-    content = re.sub(r'<iframe[^>]*>.*?</iframe>', '', content, flags=re.DOTALL | re.IGNORECASE)
-    content = re.sub(r'<object[^>]*>.*?</object>', '', content, flags=re.DOTALL | re.IGNORECASE)
-    content = re.sub(r'<embed[^>]*>.*?</embed>', '', content, flags=re.DOTALL | re.IGNORECASE)
-    content = re.sub(r'on\w+\s*=\s*["\'][^"\'>]*["\']', '', content, flags=re.IGNORECASE)
-    content = re.sub(r'on\w+\s*=\s*[^\s>]+', '', content, flags=re.IGNORECASE)
-    return content
+# NOTE: User content is stored as-is. XSS is prevented at render time by
+# Jinja2 autoescape and the nl2br filter (which escapes before inserting <br>).
+# Do not add input-side blacklist sanitization: it is bypassable and corrupts
+# legitimate text containing angle brackets.
 
 def extract_image_date(file_path):
     """Extract capture date from image EXIF data"""
@@ -206,17 +257,24 @@ def extract_image_date(file_path):
         # Try to get EXIF data
         exif_data = img.getexif()
         if exif_data:
-            # EXIF tag 36867 is DateTimeOriginal (capture time)
-            # EXIF tag 306 is DateTime
-            for tag_id in [36867, 306, 36868]:
-                if tag_id in exif_data:
-                    date_str = exif_data[tag_id]
-                    # Parse date format: 'YYYY:MM:DD HH:MM:SS'
-                    try:
-                        dt = datetime.strptime(date_str, '%Y:%m:%d %H:%M:%S')
-                        return dt.strftime('%Y-%m-%d')
-                    except ValueError:
-                        continue
+            # DateTimeOriginal (36867) and DateTimeDigitized (36868) live in the
+            # Exif sub-IFD (0x8769), not the top-level IFD0 returned by getexif().
+            # DateTime (306) lives in IFD0.
+            exif_ifd = exif_data.get_ifd(0x8769)
+            candidates = [
+                exif_ifd.get(36867),  # DateTimeOriginal (capture time)
+                exif_ifd.get(36868),  # DateTimeDigitized
+                exif_data.get(306),   # DateTime
+            ]
+            for date_str in candidates:
+                if not date_str:
+                    continue
+                # Parse date format: 'YYYY:MM:DD HH:MM:SS'
+                try:
+                    dt = datetime.strptime(str(date_str).strip(), '%Y:%m:%d %H:%M:%S')
+                    return dt.strftime('%Y-%m-%d')
+                except ValueError:
+                    continue
         
         # Fallback: try to get from filename if it contains date pattern
         filename = os.path.basename(file_path)
@@ -359,6 +417,7 @@ def compress_image(src_path, max_size=1200, quality=80):
     if not HAS_PIL:
         return src_path
     
+    tmp_path = src_path + '.tmp'
     try:
         ext = os.path.splitext(src_path)[1].lower()
         if ext == '.gif':
@@ -378,7 +437,7 @@ def compress_image(src_path, max_size=1200, quality=80):
             # Keep PNG transparency; convert palette images first.
             if img.mode not in ('RGB', 'RGBA'):
                 img = img.convert('RGBA')
-            img.save(src_path, 'PNG', optimize=True)
+            img.save(tmp_path, 'PNG', optimize=True)
         else:
             # JPEG path (also the default for unknown image types).
             if img.mode in ('RGBA', 'LA', 'P'):
@@ -390,12 +449,20 @@ def compress_image(src_path, max_size=1200, quality=80):
             save_kwargs = {'quality': quality, 'optimize': True}
             if exif_data:
                 save_kwargs['exif'] = exif_data
-            img.save(src_path, 'JPEG', **save_kwargs)
+            img.save(tmp_path, 'JPEG', **save_kwargs)
         
+        # Atomic replace: never truncate the original in place (crash safety,
+        # and hardlinked backups keep the old inode untouched).
+        os.replace(tmp_path, src_path)
         app.logger.info(f'Compressed image: {os.path.basename(src_path)} ({width}x{height} -> {img.size[0]}x{img.size[1]})')
         return src_path
     except Exception as e:
         app.logger.error(f'Image compression failed: {e}')
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
         return src_path
 
 def generate_thumbnail(src_path, thumb_path, size=400):
@@ -423,14 +490,45 @@ def generate_thumbnail(src_path, thumb_path, size=400):
         app.logger.error(f'Thumbnail generation failed: {e}')
         return None
 
-def get_db():
-    db = sqlite3.connect(app.config['DATABASE'])
+def connect_db(db_path):
+    """Open a SQLite connection with safe concurrency settings.
+
+    WAL mode allows readers and writers to proceed concurrently (request
+    threads + video-conversion threads); busy_timeout avoids immediate
+    'database is locked' errors under write contention.
+    """
+    db = sqlite3.connect(db_path, timeout=10)
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA foreign_keys = ON')
+    db.execute('PRAGMA journal_mode = WAL')
+    db.execute('PRAGMA busy_timeout = 5000')
     return db
 
+def get_db():
+    """Request-scoped connection, cached on flask.g and closed by teardown.
+
+    Outside an app context (startup scripts) returns a standalone connection
+    that the caller must close.
+    """
+    if not has_app_context():
+        return connect_db(app.config['DATABASE'])
+    path = app.config['DATABASE']
+    db = g.get('db')
+    if db is None or g.get('db_path') != path:
+        if db is not None:
+            db.close()
+        g.db = connect_db(path)
+        g.db_path = path
+    return g.db
+
+@app.teardown_appcontext
+def close_db(exc):
+    db = g.pop('db', None)
+    if db is not None:
+        db.close()
+
 def init_db():
-    db = get_db()
+    db = connect_db(app.config['DATABASE'])
     db.execute('''CREATE TABLE IF NOT EXISTS entries (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         title TEXT NOT NULL, content TEXT NOT NULL,
@@ -442,13 +540,25 @@ def init_db():
         entry_id INTEGER NOT NULL, filename TEXT NOT NULL,
         filepath TEXT NOT NULL, media_type TEXT NOT NULL,
         poster TEXT DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'ready',
         FOREIGN KEY (entry_id) REFERENCES entries(id) ON DELETE CASCADE
     )''')
+    
+    # Migration: add status column to existing databases
+    cols = [r[1] for r in db.execute('PRAGMA table_info(media)')]
+    if 'status' not in cols:
+        db.execute("ALTER TABLE media ADD COLUMN status TEXT NOT NULL DEFAULT 'ready'")
     
     # Add indexes for better performance
     db.execute('CREATE INDEX IF NOT EXISTS idx_entries_entry_date ON entries(entry_date)')
     db.execute('CREATE INDEX IF NOT EXISTS idx_media_entry_id ON media(entry_id)')
     db.execute('CREATE INDEX IF NOT EXISTS idx_media_filepath ON media(filepath)')
+    
+    # Login rate limiting (shared across workers/processes)
+    db.execute('''CREATE TABLE IF NOT EXISTS login_attempts (
+        ip TEXT NOT NULL, ts REAL NOT NULL
+    )''')
+    db.execute('CREATE INDEX IF NOT EXISTS idx_login_attempts_ip ON login_attempts(ip)')
     
     db.commit(); db.close()
 
@@ -456,8 +566,19 @@ def convert_heic(src_path):
     jpg_path = src_path.rsplit('.',1)[0] + '.jpg'
     if HAS_PIL:
         try:
+            from PIL import ImageOps
             img = Image.open(src_path)
-            img.save(jpg_path, 'JPEG', quality=90)
+            # Apply EXIF orientation (no-op if the decoder already rotated)
+            # so portrait photos are never saved sideways.
+            img = ImageOps.exif_transpose(img)
+            if img.mode not in ('RGB', 'L'):
+                img = img.convert('RGB')
+            # Preserve EXIF (capture date, camera info) in the JPEG output.
+            save_kwargs = {'quality': 90}
+            exif = img.info.get('exif')
+            if exif:
+                save_kwargs['exif'] = exif
+            img.save(jpg_path, 'JPEG', **save_kwargs)
             os.remove(src_path)
             return jpg_path
         except Exception:
@@ -493,7 +614,7 @@ def generate_thumb(video_path, thumb_path):
         r = subprocess.run(['ffmpeg', '-i', video_path, '-ss', '00:00:01', '-vframes', '1', '-q:v', '2', '-y', thumb_path],
                           capture_output=True, timeout=30)
         return r.returncode == 0 and os.path.exists(thumb_path)
-    except:
+    except Exception:
         return False
 
 def extract_thumb_async(video_path):
@@ -512,7 +633,7 @@ def extract_thumb_async(video_path):
             
             # Find the media record by filepath
             video_fn = os.path.basename(video_path)
-            db = sqlite3.connect(app.config['DATABASE'])
+            db = connect_db(app.config['DATABASE'])
             db.execute('UPDATE media SET poster=? WHERE filepath=?',
                        (poster, f'{eid}/{video_fn}'))
             db.commit()
@@ -521,20 +642,74 @@ def extract_thumb_async(video_path):
         app.logger.error(f'Error extracting thumbnail: {e}')
 
 def convert_video_async(src_path, mp4_path, db_path, media_id):
-    success = convert_video(src_path, mp4_path)
-    if success:
-        mp4_fn = os.path.basename(mp4_path)
-        edir = os.path.dirname(mp4_path)
-        eid = os.path.basename(edir)
-        thumb_fn = mp4_fn.rsplit('.', 1)[0] + '_thumb.jpg'
-        thumb_path = os.path.join(edir, thumb_fn)
-        poster = ''
-        if generate_thumb(mp4_path, thumb_path):
-            poster = f'{eid}/{thumb_fn}'
-        db = sqlite3.connect(db_path)
-        db.execute('UPDATE media SET filepath=?, media_type=?, poster=? WHERE id=?',
-                   (f'{eid}/{mp4_fn}', 'video', poster, media_id))
-        db.commit(); db.close()
+    """Convert MOV->MP4 and update the media record.
+
+    The record keeps pointing at the original file until conversion
+    succeeds, so a failure or process restart never leaves a dangling
+    filepath. status: pending -> ready | failed.
+    """
+    try:
+        if os.path.exists(src_path):
+            success = convert_video(src_path, mp4_path)
+        else:
+            # Source already gone (e.g. converted before a crash): trust mp4 if present
+            success = os.path.exists(mp4_path)
+        db = connect_db(db_path)
+        try:
+            if success:
+                mp4_fn = os.path.basename(mp4_path)
+                edir = os.path.dirname(mp4_path)
+                eid = os.path.basename(edir)
+                thumb_fn = mp4_fn.rsplit('.', 1)[0] + '_thumb.jpg'
+                thumb_path = os.path.join(edir, thumb_fn)
+                poster = ''
+                if generate_thumb(mp4_path, thumb_path):
+                    poster = f'{eid}/{thumb_fn}'
+                db.execute('UPDATE media SET filepath=?, media_type=?, poster=?, status=? WHERE id=?',
+                           (f'{eid}/{mp4_fn}', 'video', poster, 'ready', media_id))
+            else:
+                app.logger.error(f'Video conversion failed for media {media_id}: {src_path}')
+                db.execute('UPDATE media SET status=? WHERE id=?', ('failed', media_id))
+            db.commit()
+        finally:
+            db.close()
+    except Exception as e:
+        app.logger.error(f'Video conversion error for media {media_id}: {e}')
+        try:
+            db = connect_db(db_path)
+            db.execute('UPDATE media SET status=? WHERE id=?', ('failed', media_id))
+            db.commit(); db.close()
+        except Exception:
+            pass
+
+def recover_pending_conversions():
+    """Requeue or finalize conversions interrupted by a restart.
+
+    Called at startup so daemon-thread conversions lost on redeploy are
+    recovered instead of leaving 'pending' rows forever.
+    """
+    db = connect_db(app.config['DATABASE'])
+    try:
+        rows = db.execute("SELECT * FROM media WHERE status='pending'").fetchall()
+    finally:
+        db.close()
+    for m in rows:
+        src_path = os.path.join(app.config['UPLOAD_FOLDER'], m['filepath'])
+        base, ext = os.path.splitext(src_path)
+        if ext.lower() != '.mov':
+            # Not a conversion job; nothing to do
+            db = connect_db(app.config['DATABASE'])
+            db.execute('UPDATE media SET status=? WHERE id=?', ('ready', m['id']))
+            db.commit(); db.close()
+            continue
+        mp4_path = base + '.mp4'
+        if os.path.exists(src_path):
+            threading.Thread(target=convert_video_async,
+                             args=(src_path, mp4_path, app.config['DATABASE'], m['id']),
+                             daemon=True).start()
+        else:
+            # Finalize synchronously (mp4 exists -> ready, else failed)
+            convert_video_async(src_path, mp4_path, app.config['DATABASE'], m['id'])
 
 def save_uploaded_files(eid, files):
     edir = os.path.join(app.config['UPLOAD_FOLDER'], str(eid))
@@ -573,6 +748,16 @@ def save_uploaded_files(eid, files):
             app.logger.error(f'File validation error: {e}')
             # Continue processing if validation fails
         
+        # Preserve the untouched original before lossy conversion/compression.
+        # Kept under uploads/<eid>/originals/ (removed with the entry/media).
+        if ext in {'jpg', 'jpeg', 'png', 'gif', 'heic', 'heif'}:
+            orig_dir = os.path.join(edir, 'originals')
+            try:
+                os.makedirs(orig_dir, exist_ok=True)
+                shutil.copy2(fpath, os.path.join(orig_dir, new_fn))
+            except Exception as e:
+                app.logger.error(f'Failed to preserve original {new_fn}: {e}')
+        
         if ext in {'heic','heif'}:
             result = convert_heic(fpath)
             if result:
@@ -582,8 +767,10 @@ def save_uploaded_files(eid, files):
         if ext == 'mov':
             mp4_fn = new_fn.rsplit('.',1)[0] + '.mp4'
             mp4_path = os.path.join(edir, mp4_fn)
-            cur = db.execute('INSERT INTO media (entry_id,filename,filepath,media_type,poster) VALUES (?,?,?,?,?)',
-                             (eid, fn, f'{eid}/{new_fn}', 'video', ''))
+            # Keep filepath pointing at the original MOV until conversion
+            # succeeds; status tracks the async conversion.
+            cur = db.execute('INSERT INTO media (entry_id,filename,filepath,media_type,poster,status) VALUES (?,?,?,?,?,?)',
+                             (eid, fn, f'{eid}/{new_fn}', 'video', '', 'pending'))
             mid = cur.lastrowid
             db.commit()
             thread = threading.Thread(target=convert_video_async,
@@ -611,7 +798,7 @@ def save_uploaded_files(eid, files):
             if mtype == 'video':
                 threading.Thread(target=extract_thumb_async, args=(fpath,), daemon=True).start()
         count += 1
-    db.commit(); db.close()
+    db.commit()
     
     # Return the earliest date found, or None
     if extracted_dates:
@@ -620,26 +807,37 @@ def save_uploaded_files(eid, files):
 
 @app.route('/')
 def timeline():
+    # Private site: browsing requires login (admin or viewer).
+    if not is_logged_in():
+        return redirect('/login')
+    # Paginate so the page stays fast as the diary grows over the years.
+    page = max(1, request.args.get('page', 1, type=int))
+    per_page = min(100, max(1, request.args.get('per_page', 50, type=int)))
     db = get_db()
-    entries = db.execute('SELECT * FROM entries ORDER BY entry_date ASC, id ASC').fetchall()
-    media_rows = db.execute('SELECT * FROM media ORDER BY id ASC').fetchall()
+    total = db.execute('SELECT COUNT(*) FROM entries').fetchone()[0]
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = min(page, total_pages)
+    entries = db.execute('SELECT * FROM entries ORDER BY entry_date ASC, id ASC LIMIT ? OFFSET ?',
+                         (per_page, (page - 1) * per_page)).fetchall()
+    ids = [e['id'] for e in entries]
     media_by_entry = {}
-    for m in media_rows:
-        media_by_entry.setdefault(m['entry_id'], []).append(m)
+    if ids:
+        placeholders = ','.join('?' * len(ids))
+        media_rows = db.execute(
+            f'SELECT * FROM media WHERE entry_id IN ({placeholders}) ORDER BY id ASC', ids).fetchall()
+        for m in media_rows:
+            media_by_entry.setdefault(m['entry_id'], []).append(m)
     result = [{'entry': e, 'media': media_by_entry.get(e['id'], [])} for e in entries]
-    db.close()
-    return render_template('timeline.html', entries=result, logged_in=session.get('auth'))
+    return render_template('timeline.html', entries=result, logged_in=is_logged_in(),
+                           is_admin=bool(session.get('auth')),
+                           page=page, per_page=per_page, total_pages=total_pages, total_entries=total)
 
 @app.route('/login', methods=['GET','POST'])
 def login():
     if request.method == 'POST':
-        # Rate limiting
+        # Rate limiting (persisted, shared across workers)
         ip = request.remote_addr
-        now = time.time()
-        # Clean old attempts
-        login_attempts[ip] = [t for t in login_attempts[ip] if now - t < LOGIN_BLOCK_TIME]
-        
-        if len(login_attempts[ip]) >= MAX_LOGIN_ATTEMPTS:
+        if is_rate_limited(ip):
             app.logger.warning(f'Rate limited login attempt from {ip}')
             return render_template('login.html', error='登录尝试过多，请稍后再试')
         
@@ -647,31 +845,40 @@ def login():
         session_token = session.get('csrf_token')
         form_token = request.form.get('csrf_token')
         
-        # Debug logging
-        app.logger.info(f'Login attempt - Session token: {session_token[:20] if session_token else None}..., Form token: {form_token[:20] if form_token else None}...')
-        
-        if not form_token or session_token != form_token:
+        if not form_token or not session_token or not hmac.compare_digest(session_token, form_token):
             app.logger.warning(f'CSRF token invalid from {ip}')
             return render_template('login.html', error='CSRF token 无效，请刷新页面重试')
         
         password = request.form.get('password', '')
         if check_password_hash(ADMIN_PASSWORD_HASH, password):
-            # Successful login - clear attempts
-            login_attempts.pop(ip, None)
+            # Successful admin login - clear attempts
+            clear_login_attempts(ip)
             session.clear()  # Rotate session to prevent session fixation
             session['auth'] = True
+            session['role'] = 'admin'
             session.permanent = True  # Session expires after 30 days by default
-            app.logger.info(f'Successful login from {ip}')
+            app.logger.info(f'Successful admin login from {ip}')
             return redirect('/admin')
         
+        if VIEWER_PASSWORD_HASH and check_password_hash(VIEWER_PASSWORD_HASH, password):
+            # Successful viewer login - read-only access, no admin rights
+            clear_login_attempts(ip)
+            session.clear()
+            session['role'] = 'viewer'
+            session.permanent = True
+            app.logger.info(f'Successful viewer login from {ip}')
+            return redirect('/')
+        
         # Failed login - record attempt
-        login_attempts[ip].append(now)
+        record_failed_login(ip)
         app.logger.warning(f'Failed login attempt from {ip}')
         return render_template('login.html', error='密码错误')
     return render_template('login.html')
 
-@app.route('/logout')
+@app.route('/logout', methods=['POST'])
 def logout():
+    if not validate_csrf():
+        return jsonify({'error':'CSRF token 无效'}), 403
     session.pop('auth', None)
     return redirect('/')
 
@@ -688,11 +895,42 @@ def edit_page(eid):
     db = get_db()
     entry = db.execute('SELECT * FROM entries WHERE id=?', (eid,)).fetchone()
     if not entry:
-        db.close()
         return redirect('/')
     media = db.execute('SELECT * FROM media WHERE entry_id=?', (eid,)).fetchall()
-    db.close()
     return render_template('edit.html', entry=entry, media=media)
+
+def extract_dates_from_uploads(files):
+    """Extract capture dates from uploaded files without creating an entry.
+
+    Each file is saved to a temp file for probing, then its stream is
+    rewound so save_uploaded_files() can persist it afterwards.
+    """
+    import tempfile
+    dates = []
+    for f in files:
+        if not f or not f.filename or not allowed_file(f.filename):
+            continue
+        fn = secure_filename(f.filename)
+        if not fn:
+            continue
+        ext = fn.rsplit('.', 1)[1].lower()
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=f'.{ext}')
+        try:
+            f.save(tmp.name)
+            d = extract_media_date(tmp.name, ext)
+            if d:
+                dates.append(d)
+        finally:
+            tmp.close()
+            try:
+                os.remove(tmp.name)
+            except OSError:
+                pass
+        try:
+            f.stream.seek(0)
+        except Exception:
+            pass
+    return dates
 
 @app.route('/api/entries', methods=['POST'])
 def create_entry():
@@ -717,51 +955,17 @@ def create_entry():
     if len(content) > 100000:
         return jsonify({'error':'内容过长（最多100000字）'}), 400
     
-    # Save files first to extract dates
     files = request.files.getlist('media')
     
-    # If no date provided, try to extract from files
+    # If no date provided, extract from files BEFORE inserting the entry so
+    # it is never published with a placeholder date (and no half-created
+    # entry is left behind if something fails).
     if not entry_date and files:
-        # Sanitize content the same way the normal path does.
-        title = sanitize_content(title)
-        content = sanitize_content(content)
-        
-        # Create a temporary entry to save files
-        db = get_db()
-        try:
-            cur = db.execute('INSERT INTO entries (title,content,entry_date) VALUES (?,?,?)',
-                             (title, content, '2000-01-01'))  # Temporary date
-            eid = cur.lastrowid
-            db.commit()
-        except Exception as e:
-            app.logger.error(f'Database error creating entry: {e}')
-            return jsonify({'error':'数据库错误'}), 500
-        finally:
-            db.close()
-        
-        # Save files and extract dates
-        count, extracted_date = save_uploaded_files(eid, files)
-        
-        # Use extracted date if available, otherwise use today
-        if extracted_date:
-            entry_date = extracted_date
-            app.logger.info(f'Using extracted date: {extracted_date}')
-        else:
-            entry_date = datetime.now().strftime('%Y-%m-%d')
-        
-        # Update the entry with the correct date
-        db = get_db()
-        try:
-            db.execute('UPDATE entries SET entry_date=? WHERE id=?', (entry_date, eid))
-            db.commit()
-        except Exception as e:
-            app.logger.error(f'Database error updating entry date: {e}')
-        finally:
-            db.close()
-        
-        return jsonify({'id':eid, 'success':True, 'entry_date':entry_date})
+        dates = extract_dates_from_uploads(files)
+        if dates:
+            entry_date = min(dates)
+            app.logger.info(f'Using extracted date: {entry_date}')
     
-    # If date provided or no files, proceed normally
     if not entry_date:
         entry_date = datetime.now().strftime('%Y-%m-%d')
     
@@ -770,10 +974,6 @@ def create_entry():
         datetime.strptime(entry_date, '%Y-%m-%d')
     except ValueError:
         return jsonify({'error':'日期格式无效'}), 400
-    
-    # Sanitize content
-    title = sanitize_content(title)
-    content = sanitize_content(content)
     
     db = get_db()
     try:
@@ -784,8 +984,6 @@ def create_entry():
     except Exception as e:
         app.logger.error(f'Database error creating entry: {e}')
         return jsonify({'error':'数据库错误'}), 500
-    finally:
-        db.close()
     
     count, extracted_date = save_uploaded_files(eid, files)
     return jsonify({'id':eid, 'success':True, 'entry_date':entry_date})
@@ -833,7 +1031,7 @@ def extract_date_from_files():
             # Clean up temp file
             try:
                 os.remove(tmp_path)
-            except:
+            except OSError:
                 pass
     
     # Return the earliest date if available
@@ -876,10 +1074,6 @@ def update_entry(eid):
     except ValueError:
         return jsonify({'error':'日期格式无效'}), 400
     
-    # Sanitize content
-    title = sanitize_content(title)
-    content = sanitize_content(content)
-    
     db = get_db()
     try:
         exists = db.execute('SELECT 1 FROM entries WHERE id=?', (eid,)).fetchone()
@@ -891,8 +1085,6 @@ def update_entry(eid):
     except Exception as e:
         app.logger.error(f'Database error updating entry {eid}: {e}')
         return jsonify({'error':'数据库错误'}), 500
-    finally:
-        db.close()
     
     return jsonify({'success':True})
 
@@ -931,13 +1123,21 @@ def delete_media(mid):
                         os.remove(fpath)
                     except Exception as e:
                         app.logger.error(f'Error deleting file {fpath}: {e}')
+            # Remove preserved original (extension may differ, e.g. HEIC->JPG)
+            import glob
+            eid_dir = os.path.dirname(m['filepath'])
+            base_name = os.path.basename(base)
+            for orig in glob.glob(os.path.join(app.config['UPLOAD_FOLDER'],
+                                               eid_dir, 'originals', base_name + '.*')):
+                try:
+                    os.remove(orig)
+                except Exception as e:
+                    app.logger.error(f'Error deleting original {orig}: {e}')
             db.execute('DELETE FROM media WHERE id=?', (mid,))
             db.commit()
     except Exception as e:
         app.logger.error(f'Database error deleting media {mid}: {e}')
         return jsonify({'error':'数据库错误'}), 500
-    finally:
-        db.close()
     
     return jsonify({'success':True})
 
@@ -970,30 +1170,37 @@ def delete_entry(eid):
         db.execute('DELETE FROM entries WHERE id=?', (eid,))
         db.commit()
     except Exception as e:
-        db.close()
         app.logger.error(f'Database error deleting entry {eid}: {e}')
         return jsonify({'error':'数据库错误'}), 500
-    finally:
-        db.close()
     
     return jsonify({'success':True})
 
 @app.route('/uploads/<path:fn>')
 def serve_upload(fn):
+    if not is_logged_in():
+        return redirect('/login')
     return send_from_directory(app.config['UPLOAD_FOLDER'], fn)
+
+@app.route('/robots.txt')
+def robots():
+    # Keep the private diary out of search engines (paired with X-Robots-Tag).
+    return Response('User-agent: *\nDisallow: /\n', mimetype='text/plain')
 
 @app.after_request
 def add_security_headers(response):
     # Security headers
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'SAMEORIGIN'
-    response.headers['X-XSS-Protection'] = '1; mode=block'
     response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
+    # Private site: never index anything (pages, uploads, API)
+    response.headers['X-Robots-Tag'] = 'noindex, nofollow, noarchive'
     
-    # Content Security Policy
+    # Content Security Policy: scripts require a per-request nonce (no
+    # unsafe-inline); styles keep unsafe-inline for inline style attributes.
+    nonce = getattr(g, 'csp_nonce', '')
     csp = (
         "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline'; "
+        f"script-src 'self' 'nonce-{nonce}'; "
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data: blob:; "
         "media-src 'self' blob:; "
@@ -1019,7 +1226,11 @@ def add_security_headers(response):
     
     return response
 
+# Ensure schema exists and recover interrupted video conversions even when
+# served by gunicorn (which imports the module without running __main__).
+init_db()
+recover_pending_conversions()
+
 if __name__ == '__main__':
     os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
-    init_db()
     app.run(host='0.0.0.0', port=5000, debug=False)

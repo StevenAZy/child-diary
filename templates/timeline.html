@@ -36,6 +36,10 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
 .del-btn:hover{background:#e8776f;color:#fff}
 .media-area{border-radius:16px;overflow:hidden}
 .media-area img{width:100%;display:block;border-radius:16px}
+.media-note{font-size:12px;color:#999;margin-top:4px}
+.pagination{display:flex;justify-content:center;align-items:center;gap:16px;margin:24px 0;font-size:14px;color:#888}
+.pagination a{color:#e8896b;text-decoration:none}
+.pagination .pg-disabled{color:#ccc}
 .media-area video{width:100%;display:block;border-radius:16px;background:#000}
 .media-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
 .media-grid img,.media-grid video{width:100%;aspect-ratio:1;object-fit:cover;border-radius:12px}
@@ -94,10 +98,11 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
 </head>
 <body>
 <div class="nav">
+  {% if is_admin %}<a href="/admin">写日记</a><span style="color:#ddd;margin:0 4px">·</span>{% endif %}
   {% if logged_in %}
-    <a href="/admin">写日记</a><span style="color:#ddd;margin:0 4px">·</span><a href="/logout">退出</a>
+    <form method="post" action="/logout" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" style="background:none;border:none;padding:0;font:inherit;color:inherit;cursor:pointer;text-decoration:underline">退出</button></form>
   {% else %}
-    <a href="/login">管理</a>
+    <a href="/login">登录</a>
   {% endif %}
 </div>
 <div class="header">
@@ -113,10 +118,10 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
     <div class="tl-item">
       <div class="side-l">
         <div class="card">
-          {% if logged_in %}
+          {% if is_admin %}
           <div class="card-actions">
             <a href="/edit/{{ entry.id }}" class="edit-btn" title="编辑">✎</a>
-            <button class="del-btn" onclick="delEntry({{ entry.id }})" title="删除">×</button>
+            <button class="del-btn" data-id="{{ entry.id }}" title="删除">×</button>
           </div>
           {% endif %}
           <span class="date">{{ entry.entry_date }}</span>
@@ -131,7 +136,7 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
           {% if media|length == 1 %}
             {% set m = media[0] %}
             {% if m.media_type == 'video' %}
-              {% if m.poster %}<video controls preload="metadata" playsinline poster="/uploads/{{ m.poster }}"><source src="/uploads/{{ m.filepath }}">{% else %}{% set _thumb = m.filepath.rsplit(".", 1)[0] + "_thumb.jpg" %}<video controls preload="metadata" playsinline poster="/uploads/{{ _thumb }}"><source src="/uploads/{{ m.filepath }}">{% endif %}</video>
+              {% if m.poster %}<video controls preload="metadata" playsinline poster="/uploads/{{ m.poster }}"><source src="/uploads/{{ m.filepath }}">{% else %}{% set _thumb = m.filepath.rsplit(".", 1)[0] + "_thumb.jpg" %}<video controls preload="metadata" playsinline poster="/uploads/{{ _thumb }}"><source src="/uploads/{{ m.filepath }}">{% endif %}</video>{% if m.status == 'pending' %}<div class="media-note">⏳ 视频处理中…</div>{% elif m.status == 'failed' %}<div class="media-note">⚠️ 视频转换失败，可能无法播放</div>{% endif %}
             {% else %}
               <a class="lightbox-link" href="/uploads/{{ m.filepath }}">{% if m.poster %}<img src="/uploads/{{ m.poster }}" alt="{{ m.filename }}" loading="lazy">{% else %}<img src="/uploads/{{ m.filepath }}" alt="{{ m.filename }}" loading="lazy">{% endif %}</a>
             {% endif %}
@@ -139,7 +144,7 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
             <div class="media-grid">
             {% for m in media %}
               {% if m.media_type == 'video' %}
-                {% if m.poster %}<video controls preload="metadata" playsinline poster="/uploads/{{ m.poster }}"><source src="/uploads/{{ m.filepath }}">{% else %}{% set _thumb = m.filepath.rsplit(".", 1)[0] + "_thumb.jpg" %}<video controls preload="metadata" playsinline poster="/uploads/{{ _thumb }}"><source src="/uploads/{{ m.filepath }}">{% endif %}</video>
+                {% if m.poster %}<video controls preload="metadata" playsinline poster="/uploads/{{ m.poster }}"><source src="/uploads/{{ m.filepath }}">{% else %}{% set _thumb = m.filepath.rsplit(".", 1)[0] + "_thumb.jpg" %}<video controls preload="metadata" playsinline poster="/uploads/{{ _thumb }}"><source src="/uploads/{{ m.filepath }}">{% endif %}</video>{% if m.status == 'pending' %}<div class="media-note">⏳ 视频处理中…</div>{% elif m.status == 'failed' %}<div class="media-note">⚠️ 视频转换失败，可能无法播放</div>{% endif %}
               {% else %}
                 <a class="lightbox-link" href="/uploads/{{ m.filepath }}">{% if m.poster %}<img src="/uploads/{{ m.poster }}" alt="{{ m.filename }}" loading="lazy">{% else %}<img src="/uploads/{{ m.filepath }}" alt="{{ m.filename }}" loading="lazy">{% endif %}</a>
               {% endif %}
@@ -158,7 +163,7 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
           {% if media|length == 1 %}
             {% set m = media[0] %}
             {% if m.media_type == 'video' %}
-              {% if m.poster %}<video controls preload="metadata" playsinline poster="/uploads/{{ m.poster }}"><source src="/uploads/{{ m.filepath }}">{% else %}{% set _thumb = m.filepath.rsplit(".", 1)[0] + "_thumb.jpg" %}<video controls preload="metadata" playsinline poster="/uploads/{{ _thumb }}"><source src="/uploads/{{ m.filepath }}">{% endif %}</video>
+              {% if m.poster %}<video controls preload="metadata" playsinline poster="/uploads/{{ m.poster }}"><source src="/uploads/{{ m.filepath }}">{% else %}{% set _thumb = m.filepath.rsplit(".", 1)[0] + "_thumb.jpg" %}<video controls preload="metadata" playsinline poster="/uploads/{{ _thumb }}"><source src="/uploads/{{ m.filepath }}">{% endif %}</video>{% if m.status == 'pending' %}<div class="media-note">⏳ 视频处理中…</div>{% elif m.status == 'failed' %}<div class="media-note">⚠️ 视频转换失败，可能无法播放</div>{% endif %}
             {% else %}
               <a class="lightbox-link" href="/uploads/{{ m.filepath }}">{% if m.poster %}<img src="/uploads/{{ m.poster }}" alt="{{ m.filename }}" loading="lazy">{% else %}<img src="/uploads/{{ m.filepath }}" alt="{{ m.filename }}" loading="lazy">{% endif %}</a>
             {% endif %}
@@ -166,7 +171,7 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
             <div class="media-grid">
             {% for m in media %}
               {% if m.media_type == 'video' %}
-                {% if m.poster %}<video controls preload="metadata" playsinline poster="/uploads/{{ m.poster }}"><source src="/uploads/{{ m.filepath }}">{% else %}{% set _thumb = m.filepath.rsplit(".", 1)[0] + "_thumb.jpg" %}<video controls preload="metadata" playsinline poster="/uploads/{{ _thumb }}"><source src="/uploads/{{ m.filepath }}">{% endif %}</video>
+                {% if m.poster %}<video controls preload="metadata" playsinline poster="/uploads/{{ m.poster }}"><source src="/uploads/{{ m.filepath }}">{% else %}{% set _thumb = m.filepath.rsplit(".", 1)[0] + "_thumb.jpg" %}<video controls preload="metadata" playsinline poster="/uploads/{{ _thumb }}"><source src="/uploads/{{ m.filepath }}">{% endif %}</video>{% if m.status == 'pending' %}<div class="media-note">⏳ 视频处理中…</div>{% elif m.status == 'failed' %}<div class="media-note">⚠️ 视频转换失败，可能无法播放</div>{% endif %}
               {% else %}
                 <a class="lightbox-link" href="/uploads/{{ m.filepath }}">{% if m.poster %}<img src="/uploads/{{ m.poster }}" alt="{{ m.filename }}" loading="lazy">{% else %}<img src="/uploads/{{ m.filepath }}" alt="{{ m.filename }}" loading="lazy">{% endif %}</a>
               {% endif %}
@@ -179,10 +184,10 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
       <div class="center"><div class="dot"></div></div>
       <div class="side-r">
         <div class="card">
-          {% if logged_in %}
+          {% if is_admin %}
           <div class="card-actions">
             <a href="/edit/{{ entry.id }}" class="edit-btn" title="编辑">✎</a>
-            <button class="del-btn" onclick="delEntry({{ entry.id }})" title="删除">×</button>
+            <button class="del-btn" data-id="{{ entry.id }}" title="删除">×</button>
           </div>
           {% endif %}
           <span class="date">{{ entry.entry_date }}</span>
@@ -196,18 +201,25 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
 {% else %}
   <div class="empty">
     <h2>还没有日记</h2>
-    <p>{% if logged_in %}去 <a href="/admin">写日记</a> 记录第一篇{% else %}暂无内容{% endif %}</p>
+    <p>{% if is_admin %}去 <a href="/admin">写日记</a> 记录第一篇{% else %}暂无内容{% endif %}</p>
   </div>
+{% endif %}
+{% if total_pages > 1 %}
+<div class="pagination">
+  {% if page > 1 %}<a href="/?page={{ page - 1 }}&per_page={{ per_page }}">← 较新</a>{% else %}<span class="pg-disabled">← 较新</span>{% endif %}
+  <span>第 {{ page }} / {{ total_pages }} 页 · 共 {{ total_entries }} 篇</span>
+  {% if page < total_pages %}<a href="/?page={{ page + 1 }}&per_page={{ per_page }}">较旧 →</a>{% else %}<span class="pg-disabled">较旧 →</span>{% endif %}
+</div>
 {% endif %}
 </div>
 <div id="lightbox" class="lightbox">
-  <button class="lb-close" onclick="closeLightbox()" aria-label="关闭">×</button>
-  <button class="lb-nav lb-prev" id="lbPrev" onclick="lbNav(-1)" aria-label="上一张">‹</button>
+  <button class="lb-close" id="lbClose" aria-label="关闭">×</button>
+  <button class="lb-nav lb-prev" id="lbPrev" aria-label="上一张">‹</button>
   <img id="lightboxImg" src="" alt="">
-  <button class="lb-nav lb-next" id="lbNext" onclick="lbNav(1)" aria-label="下一张">›</button>
+  <button class="lb-nav lb-next" id="lbNext" aria-label="下一张">›</button>
   <div class="lb-counter" id="lbCounter"></div>
 </div>
-<script>
+<script nonce="{{ csp_nonce() }}">
 async function delEntry(id){
   if(!confirm('确定要删除这条日记吗？'))return;
   const r=await fetch('/api/entries/'+id,{
@@ -279,6 +291,15 @@ lightbox.addEventListener('touchend', function(e){
   const dx = touchStartX - e.changedTouches[0].clientX;
   if(Math.abs(dx) > 50) lbNav(dx > 0 ? 1 : -1);
 }, {passive: true});
+
+// CSP-safe event wiring (no inline onclick)
+document.getElementById('lbClose').addEventListener('click', closeLightbox);
+lbPrev.addEventListener('click', () => lbNav(-1));
+lbNext.addEventListener('click', () => lbNav(1));
+document.addEventListener('click', e => {
+  const b = e.target.closest('.del-btn');
+  if (b) delEntry(b.dataset.id);
+});
 </script>
 </body>
 </html>
