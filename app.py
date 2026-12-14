@@ -749,15 +749,27 @@ def save_uploaded_files(eid, files):
 
 @app.route('/')
 def timeline():
+    # Paginate so the page stays fast as the diary grows over the years.
+    page = max(1, request.args.get('page', 1, type=int))
+    per_page = min(100, max(1, request.args.get('per_page', 50, type=int)))
     db = get_db()
-    entries = db.execute('SELECT * FROM entries ORDER BY entry_date ASC, id ASC').fetchall()
-    media_rows = db.execute('SELECT * FROM media ORDER BY id ASC').fetchall()
+    total = db.execute('SELECT COUNT(*) FROM entries').fetchone()[0]
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = min(page, total_pages)
+    entries = db.execute('SELECT * FROM entries ORDER BY entry_date ASC, id ASC LIMIT ? OFFSET ?',
+                         (per_page, (page - 1) * per_page)).fetchall()
+    ids = [e['id'] for e in entries]
     media_by_entry = {}
-    for m in media_rows:
-        media_by_entry.setdefault(m['entry_id'], []).append(m)
+    if ids:
+        placeholders = ','.join('?' * len(ids))
+        media_rows = db.execute(
+            f'SELECT * FROM media WHERE entry_id IN ({placeholders}) ORDER BY id ASC', ids).fetchall()
+        for m in media_rows:
+            media_by_entry.setdefault(m['entry_id'], []).append(m)
     result = [{'entry': e, 'media': media_by_entry.get(e['id'], [])} for e in entries]
     db.close()
-    return render_template('timeline.html', entries=result, logged_in=session.get('auth'))
+    return render_template('timeline.html', entries=result, logged_in=session.get('auth'),
+                           page=page, per_page=per_page, total_pages=total_pages, total_entries=total)
 
 @app.route('/login', methods=['GET','POST'])
 def login():
