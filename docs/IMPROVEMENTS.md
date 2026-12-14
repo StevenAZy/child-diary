@@ -15,9 +15,11 @@
 
 - ✅ **P0 全部完成**:#1 EXIF、#2+#3 视频转换状态机、#4 WAL、#5 删 sanitize
 - ✅ **P1 全部完成**:#6 临时日期、#7 HEIC EXIF、#8 隐私(全站登录 + 只读访客角色 + noindex)、#9 限流持久化、#10 cookie/CSRF、#11 分页、#12 保留原图、#13 增量备份、#14 配置对齐、#15 init_db(随 P0 #2+#3 一并解决)
-- ⬜ **P2 未开始**:#16 CSP nonce、#17 JS 去重、#18 测试完善、#19 CI、#20 连接管理
+- ✅ **P2 全部完成**:#16 CSP nonce(内联 onclick 全部重构为事件监听)、#17 JS 去重(static/upload.js)、#18 测试完善(requirements-dev + 媒体 API 覆盖)、#19 CI(GitHub Actions: ruff + pytest + node 语法检查)、#20 连接管理(flask.g + teardown)
 
-测试:74 个(test_app 69 + test_backup 5),全部通过。每项修复均单独分支 → 测试 → 合并回 improvements/priority-fixes → 删除分支。
+测试:89 个(test_app 84 + test_backup 5),全部通过;ruff 无告警。每项修复均单独分支 → 测试 → 合并回 improvements/priority-fixes → 删除分支。
+
+🎉 审查发现的 20 项问题全部处理完毕。
 
 ---
 
