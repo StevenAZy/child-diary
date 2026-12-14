@@ -834,5 +834,78 @@ class TestConfigPaths(BaseTestCase):
                              os.path.join(BASE_DIR, 'uploads'))
 
 
+class TestPreserveOriginals(BaseTestCase):
+    """Lossy compression/conversion must not destroy the uploaded original."""
+
+    def _upload(self, data, filename):
+        from io import BytesIO
+        self.login()
+        resp = self.app.get('/admin')
+        import re
+        match = re.search(b'id="csrfToken" value="([^"]+)"', resp.data)
+        token = match.group(1).decode() if match else ''
+        return self.app.post('/api/entries', data={
+            'title': 'T', 'content': 'C', 'entry_date': '2024-01-01',
+            'csrf_token': token, 'media': (BytesIO(data), filename)
+        }, content_type='multipart/form-data'), token
+
+    def _big_jpeg(self):
+        from PIL import Image
+        import io
+        img = Image.frombytes('RGB', (1600, 1200), os.urandom(1600 * 1200 * 3))
+        buf = io.BytesIO()
+        img.save(buf, format='JPEG', quality=95)
+        return buf.getvalue()
+
+    def test_image_original_preserved(self):
+        from PIL import Image
+        data = self._big_jpeg()
+        resp, _ = self._upload(data, 'big.jpg')
+        eid = resp.get_json()['id']
+        db = get_db()
+        row = db.execute('SELECT filepath FROM media WHERE entry_id=?', (eid,)).fetchone()
+        db.close()
+        work = os.path.join(self.upload_dir, row['filepath'])
+        orig = os.path.join(self.upload_dir, str(eid), 'originals', os.path.basename(row['filepath']))
+        self.assertTrue(os.path.exists(orig))
+        with Image.open(orig) as o:
+            self.assertEqual(o.size, (1600, 1200))  # untouched
+        with Image.open(work) as w:
+            self.assertLessEqual(max(w.size), 1200)  # compressed working copy
+
+    def test_heic_original_preserved(self):
+        try:
+            import pillow_heif  # noqa: F401
+        except ImportError:
+            self.skipTest('pillow-heif not installed')
+        from PIL import Image
+        import io
+        img = Image.new('RGB', (40, 30), 'green')
+        buf = io.BytesIO()
+        img.save(buf, format='HEIF')
+        resp, _ = self._upload(buf.getvalue(), 'photo.heic')
+        eid = resp.get_json()['id']
+        db = get_db()
+        row = db.execute('SELECT filepath FROM media WHERE entry_id=?', (eid,)).fetchone()
+        db.close()
+        self.assertTrue(row['filepath'].endswith('.jpg'))
+        orig = os.path.join(self.upload_dir, str(eid), 'originals',
+                            os.path.basename(row['filepath']).rsplit('.', 1)[0] + '.heic')
+        self.assertTrue(os.path.exists(orig))
+
+    def test_delete_media_removes_original(self):
+        resp, token = self._upload(self._big_jpeg(), 'big.jpg')
+        eid = resp.get_json()['id']
+        db = get_db()
+        row = db.execute('SELECT id, filepath FROM media WHERE entry_id=?', (eid,)).fetchone()
+        db.close()
+        orig = os.path.join(self.upload_dir, str(eid), 'originals', os.path.basename(row['filepath']))
+        self.assertTrue(os.path.exists(orig))
+        del_resp = self.app.delete(f"/api/media/{row['id']}", headers={'X-CSRF-Token': token})
+        self.assertEqual(del_resp.status_code, 200)
+        self.assertFalse(os.path.exists(orig))
+        self.assertFalse(os.path.exists(os.path.join(self.upload_dir, row['filepath'])))
+
+
 if __name__ == '__main__':
     unittest_main()
