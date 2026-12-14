@@ -452,8 +452,14 @@ def init_db():
         entry_id INTEGER NOT NULL, filename TEXT NOT NULL,
         filepath TEXT NOT NULL, media_type TEXT NOT NULL,
         poster TEXT DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'ready',
         FOREIGN KEY (entry_id) REFERENCES entries(id) ON DELETE CASCADE
     )''')
+    
+    # Migration: add status column to existing databases
+    cols = [r[1] for r in db.execute('PRAGMA table_info(media)')]
+    if 'status' not in cols:
+        db.execute("ALTER TABLE media ADD COLUMN status TEXT NOT NULL DEFAULT 'ready'")
     
     # Add indexes for better performance
     db.execute('CREATE INDEX IF NOT EXISTS idx_entries_entry_date ON entries(entry_date)')
@@ -531,20 +537,74 @@ def extract_thumb_async(video_path):
         app.logger.error(f'Error extracting thumbnail: {e}')
 
 def convert_video_async(src_path, mp4_path, db_path, media_id):
-    success = convert_video(src_path, mp4_path)
-    if success:
-        mp4_fn = os.path.basename(mp4_path)
-        edir = os.path.dirname(mp4_path)
-        eid = os.path.basename(edir)
-        thumb_fn = mp4_fn.rsplit('.', 1)[0] + '_thumb.jpg'
-        thumb_path = os.path.join(edir, thumb_fn)
-        poster = ''
-        if generate_thumb(mp4_path, thumb_path):
-            poster = f'{eid}/{thumb_fn}'
+    """Convert MOV->MP4 and update the media record.
+
+    The record keeps pointing at the original file until conversion
+    succeeds, so a failure or process restart never leaves a dangling
+    filepath. status: pending -> ready | failed.
+    """
+    try:
+        if os.path.exists(src_path):
+            success = convert_video(src_path, mp4_path)
+        else:
+            # Source already gone (e.g. converted before a crash): trust mp4 if present
+            success = os.path.exists(mp4_path)
         db = connect_db(db_path)
-        db.execute('UPDATE media SET filepath=?, media_type=?, poster=? WHERE id=?',
-                   (f'{eid}/{mp4_fn}', 'video', poster, media_id))
-        db.commit(); db.close()
+        try:
+            if success:
+                mp4_fn = os.path.basename(mp4_path)
+                edir = os.path.dirname(mp4_path)
+                eid = os.path.basename(edir)
+                thumb_fn = mp4_fn.rsplit('.', 1)[0] + '_thumb.jpg'
+                thumb_path = os.path.join(edir, thumb_fn)
+                poster = ''
+                if generate_thumb(mp4_path, thumb_path):
+                    poster = f'{eid}/{thumb_fn}'
+                db.execute('UPDATE media SET filepath=?, media_type=?, poster=?, status=? WHERE id=?',
+                           (f'{eid}/{mp4_fn}', 'video', poster, 'ready', media_id))
+            else:
+                app.logger.error(f'Video conversion failed for media {media_id}: {src_path}')
+                db.execute('UPDATE media SET status=? WHERE id=?', ('failed', media_id))
+            db.commit()
+        finally:
+            db.close()
+    except Exception as e:
+        app.logger.error(f'Video conversion error for media {media_id}: {e}')
+        try:
+            db = connect_db(db_path)
+            db.execute('UPDATE media SET status=? WHERE id=?', ('failed', media_id))
+            db.commit(); db.close()
+        except Exception:
+            pass
+
+def recover_pending_conversions():
+    """Requeue or finalize conversions interrupted by a restart.
+
+    Called at startup so daemon-thread conversions lost on redeploy are
+    recovered instead of leaving 'pending' rows forever.
+    """
+    db = get_db()
+    try:
+        rows = db.execute("SELECT * FROM media WHERE status='pending'").fetchall()
+    finally:
+        db.close()
+    for m in rows:
+        src_path = os.path.join(app.config['UPLOAD_FOLDER'], m['filepath'])
+        base, ext = os.path.splitext(src_path)
+        if ext.lower() != '.mov':
+            # Not a conversion job; nothing to do
+            db = get_db()
+            db.execute('UPDATE media SET status=? WHERE id=?', ('ready', m['id']))
+            db.commit(); db.close()
+            continue
+        mp4_path = base + '.mp4'
+        if os.path.exists(src_path):
+            threading.Thread(target=convert_video_async,
+                             args=(src_path, mp4_path, app.config['DATABASE'], m['id']),
+                             daemon=True).start()
+        else:
+            # Finalize synchronously (mp4 exists -> ready, else failed)
+            convert_video_async(src_path, mp4_path, app.config['DATABASE'], m['id'])
 
 def save_uploaded_files(eid, files):
     edir = os.path.join(app.config['UPLOAD_FOLDER'], str(eid))
@@ -592,8 +652,10 @@ def save_uploaded_files(eid, files):
         if ext == 'mov':
             mp4_fn = new_fn.rsplit('.',1)[0] + '.mp4'
             mp4_path = os.path.join(edir, mp4_fn)
-            cur = db.execute('INSERT INTO media (entry_id,filename,filepath,media_type,poster) VALUES (?,?,?,?,?)',
-                             (eid, fn, f'{eid}/{new_fn}', 'video', ''))
+            # Keep filepath pointing at the original MOV until conversion
+            # succeeds; status tracks the async conversion.
+            cur = db.execute('INSERT INTO media (entry_id,filename,filepath,media_type,poster,status) VALUES (?,?,?,?,?,?)',
+                             (eid, fn, f'{eid}/{new_fn}', 'video', '', 'pending'))
             mid = cur.lastrowid
             db.commit()
             thread = threading.Thread(target=convert_video_async,
@@ -1017,7 +1079,11 @@ def add_security_headers(response):
     
     return response
 
+# Ensure schema exists and recover interrupted video conversions even when
+# served by gunicorn (which imports the module without running __main__).
+init_db()
+recover_pending_conversions()
+
 if __name__ == '__main__':
     os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
-    init_db()
     app.run(host='0.0.0.0', port=5000, debug=False)
