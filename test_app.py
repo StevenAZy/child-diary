@@ -43,12 +43,13 @@ class BaseTestCase(TestCase):
         app.config['TESTING'] = True
         app.config['WTF_CSRF_ENABLED'] = False
         
-        # Clear rate limiting
-        from app import login_attempts
-        login_attempts.clear()
-        
         # Initialize database
         init_db()
+        
+        # Clear rate limiting (persisted table)
+        db = get_db()
+        db.execute('DELETE FROM login_attempts')
+        db.commit(); db.close()
         
         self.app = app.test_client()
         self.app_context = app.app_context()
@@ -604,6 +605,56 @@ class TestVideoConversion(BaseTestCase):
         mid = self._add_media(eid, f'{eid}/ghost.mov')  # neither src nor mp4 exists
         recover_pending_conversions()
         self.assertEqual(self._media_row(mid)['status'], 'failed')
+
+
+class TestRateLimit(BaseTestCase):
+    """Login rate limiting persisted in SQLite (multi-worker safe)."""
+
+    def _post_password(self, password):
+        resp = self.app.get('/login')
+        import re
+        match = re.search(b'name="csrf_token" value="([^"]+)"', resp.data)
+        token = match.group(1).decode() if match else ''
+        return self.app.post('/login', data={'password': password, 'csrf_token': token})
+
+    def test_lockout_after_max_attempts(self):
+        for _ in range(5):
+            resp = self._post_password('wrong')
+            self.assertIn('密码错误', resp.data.decode())
+        # 6th attempt blocked even with the correct password
+        resp = self._post_password('test-password')
+        self.assertIn('登录尝试过多', resp.data.decode())
+
+    def test_success_clears_attempts(self):
+        for _ in range(3):
+            self._post_password('wrong')
+        resp = self._post_password('test-password')
+        self.assertEqual(resp.status_code, 302)  # redirect to /admin
+        db = get_db()
+        count = db.execute('SELECT COUNT(*) FROM login_attempts').fetchone()[0]
+        db.close()
+        self.assertEqual(count, 0)
+
+    def test_attempts_persisted_in_db(self):
+        self._post_password('wrong')
+        db = get_db()
+        count = db.execute('SELECT COUNT(*) FROM login_attempts').fetchone()[0]
+        db.close()
+        self.assertEqual(count, 1)
+
+    def test_expired_attempts_purged(self):
+        import time as _time
+        from app import is_rate_limited, LOGIN_BLOCK_TIME
+        db = get_db()
+        old = _time.time() - LOGIN_BLOCK_TIME - 10
+        for _ in range(5):
+            db.execute('INSERT INTO login_attempts (ip, ts) VALUES (?,?)', ('1.2.3.4', old))
+        db.commit(); db.close()
+        self.assertFalse(is_rate_limited('1.2.3.4'))
+        db = get_db()
+        count = db.execute('SELECT COUNT(*) FROM login_attempts').fetchone()[0]
+        db.close()
+        self.assertEqual(count, 0)
 
 
 if __name__ == '__main__':
