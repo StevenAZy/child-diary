@@ -206,17 +206,24 @@ def extract_image_date(file_path):
         # Try to get EXIF data
         exif_data = img.getexif()
         if exif_data:
-            # EXIF tag 36867 is DateTimeOriginal (capture time)
-            # EXIF tag 306 is DateTime
-            for tag_id in [36867, 306, 36868]:
-                if tag_id in exif_data:
-                    date_str = exif_data[tag_id]
-                    # Parse date format: 'YYYY:MM:DD HH:MM:SS'
-                    try:
-                        dt = datetime.strptime(date_str, '%Y:%m:%d %H:%M:%S')
-                        return dt.strftime('%Y-%m-%d')
-                    except ValueError:
-                        continue
+            # DateTimeOriginal (36867) and DateTimeDigitized (36868) live in the
+            # Exif sub-IFD (0x8769), not the top-level IFD0 returned by getexif().
+            # DateTime (306) lives in IFD0.
+            exif_ifd = exif_data.get_ifd(0x8769)
+            candidates = [
+                exif_ifd.get(36867),  # DateTimeOriginal (capture time)
+                exif_ifd.get(36868),  # DateTimeDigitized
+                exif_data.get(306),   # DateTime
+            ]
+            for date_str in candidates:
+                if not date_str:
+                    continue
+                # Parse date format: 'YYYY:MM:DD HH:MM:SS'
+                try:
+                    dt = datetime.strptime(str(date_str).strip(), '%Y:%m:%d %H:%M:%S')
+                    return dt.strftime('%Y-%m-%d')
+                except ValueError:
+                    continue
         
         # Fallback: try to get from filename if it contains date pattern
         filename = os.path.basename(file_path)
