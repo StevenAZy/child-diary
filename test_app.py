@@ -1081,5 +1081,45 @@ class TestMediaApi(BaseTestCase):
         self.assertEqual(self.app.post('/api/extract-date').status_code, 401)
 
 
+class TestCspNonce(BaseTestCase):
+    """CSP uses per-request nonces; no unsafe-inline scripts."""
+
+    def _nonce_from_csp(self, resp):
+        import re
+        csp = resp.headers.get('Content-Security-Policy', '')
+        m = re.search(r"script-src[^;]*'nonce-([^']+)'", csp)
+        return m.group(1) if m else None
+
+    def test_csp_has_nonce_no_unsafe_inline_scripts(self):
+        self.login()
+        resp = self.app.get('/')
+        csp = resp.headers['Content-Security-Policy']
+        script_src = [p for p in csp.split(';') if 'script-src' in p][0]
+        self.assertIn("'nonce-", script_src)
+        self.assertNotIn('unsafe-inline', script_src)
+
+    def test_inline_scripts_carry_matching_nonce(self):
+        import re
+        self.login()
+        resp = self.app.get('/')
+        nonce = self._nonce_from_csp(resp)
+        self.assertIsNotNone(nonce)
+        page = resp.data.decode()
+        tags = re.findall(r'<script[^>]*>', page)
+        self.assertTrue(tags)
+        for tag in tags:
+            self.assertIn(f'nonce="{nonce}"', tag)
+
+    def test_nonce_unique_per_request(self):
+        self.login()
+        n1 = self._nonce_from_csp(self.app.get('/'))
+        n2 = self._nonce_from_csp(self.app.get('/'))
+        self.assertNotEqual(n1, n2)
+
+    def test_deprecated_xss_header_removed(self):
+        resp = self.app.get('/login')
+        self.assertNotIn('X-XSS-Protection', resp.headers)
+
+
 if __name__ == '__main__':
     unittest_main()

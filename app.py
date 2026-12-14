@@ -1,13 +1,14 @@
 import os
 import hmac
 import time
+import secrets
 import sqlite3
 import subprocess
 import shutil
 import threading
 import logging
 from logging.handlers import RotatingFileHandler
-from flask import Flask, render_template, request, jsonify, send_from_directory, redirect, session, Response
+from flask import Flask, render_template, request, jsonify, send_from_directory, redirect, session, Response, g
 from werkzeug.utils import secure_filename
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
@@ -98,6 +99,16 @@ def generate_csrf_token():
     return session['csrf_token']
 
 app.jinja_env.globals['csrf_token'] = generate_csrf_token
+
+# Per-request CSP nonce: inline scripts must carry nonce="{{ csp_nonce() }}"
+@app.before_request
+def _set_csp_nonce():
+    g.csp_nonce = secrets.token_urlsafe(16)
+
+def csp_nonce():
+    return getattr(g, 'csp_nonce', '')
+
+app.jinja_env.globals['csp_nonce'] = csp_nonce
 
 def nl2br(value):
     """Escape HTML and turn newlines into <br> for safe display."""
@@ -1172,15 +1183,16 @@ def add_security_headers(response):
     # Security headers
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'SAMEORIGIN'
-    response.headers['X-XSS-Protection'] = '1; mode=block'
     response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
     # Private site: never index anything (pages, uploads, API)
     response.headers['X-Robots-Tag'] = 'noindex, nofollow, noarchive'
     
-    # Content Security Policy
+    # Content Security Policy: scripts require a per-request nonce (no
+    # unsafe-inline); styles keep unsafe-inline for inline style attributes.
+    nonce = getattr(g, 'csp_nonce', '')
     csp = (
         "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline'; "
+        f"script-src 'self' 'nonce-{nonce}'; "
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data: blob:; "
         "media-src 'self' blob:; "

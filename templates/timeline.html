@@ -121,7 +121,7 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
           {% if is_admin %}
           <div class="card-actions">
             <a href="/edit/{{ entry.id }}" class="edit-btn" title="编辑">✎</a>
-            <button class="del-btn" onclick="delEntry({{ entry.id }})" title="删除">×</button>
+            <button class="del-btn" data-id="{{ entry.id }}" title="删除">×</button>
           </div>
           {% endif %}
           <span class="date">{{ entry.entry_date }}</span>
@@ -187,7 +187,7 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
           {% if is_admin %}
           <div class="card-actions">
             <a href="/edit/{{ entry.id }}" class="edit-btn" title="编辑">✎</a>
-            <button class="del-btn" onclick="delEntry({{ entry.id }})" title="删除">×</button>
+            <button class="del-btn" data-id="{{ entry.id }}" title="删除">×</button>
           </div>
           {% endif %}
           <span class="date">{{ entry.entry_date }}</span>
@@ -213,13 +213,13 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
 {% endif %}
 </div>
 <div id="lightbox" class="lightbox">
-  <button class="lb-close" onclick="closeLightbox()" aria-label="关闭">×</button>
-  <button class="lb-nav lb-prev" id="lbPrev" onclick="lbNav(-1)" aria-label="上一张">‹</button>
+  <button class="lb-close" id="lbClose" aria-label="关闭">×</button>
+  <button class="lb-nav lb-prev" id="lbPrev" aria-label="上一张">‹</button>
   <img id="lightboxImg" src="" alt="">
-  <button class="lb-nav lb-next" id="lbNext" onclick="lbNav(1)" aria-label="下一张">›</button>
+  <button class="lb-nav lb-next" id="lbNext" aria-label="下一张">›</button>
   <div class="lb-counter" id="lbCounter"></div>
 </div>
-<script>
+<script nonce="{{ csp_nonce() }}">
 async function delEntry(id){
   if(!confirm('确定要删除这条日记吗？'))return;
   const r=await fetch('/api/entries/'+id,{
@@ -291,6 +291,15 @@ lightbox.addEventListener('touchend', function(e){
   const dx = touchStartX - e.changedTouches[0].clientX;
   if(Math.abs(dx) > 50) lbNav(dx > 0 ? 1 : -1);
 }, {passive: true});
+
+// CSP-safe event wiring (no inline onclick)
+document.getElementById('lbClose').addEventListener('click', closeLightbox);
+lbPrev.addEventListener('click', () => lbNav(-1));
+lbNext.addEventListener('click', () => lbNav(1));
+document.addEventListener('click', e => {
+  const b = e.target.closest('.del-btn');
+  if (b) delEntry(b.dataset.id);
+});
 </script>
 </body>
 </html>
