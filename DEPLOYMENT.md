@@ -44,9 +44,12 @@
 ```
 ~/child-diary/
 ├── app.py                    # Flask 主程序
-├── diary.db                  # SQLite 数据库
-├── venv/                     # Python 虚拟环境
-├── uploads/                  # 上传的图片/视频
+├── Dockerfile                # Docker 镜像定义
+├── docker-compose.yml        # Docker 编排
+├── Makefile                  # make up / logs / backup 等
+├── data/                     # 数据目录（挂载进容器）
+│   ├── diary.db              # SQLite 数据库（WAL）
+│   ├── uploads/              # 上传的图片/视频
 │   ├── 1/                   # 按日记 ID 分目录
 │   │   ├── xxx.jpg          # 原图/转换后的图
 │   │   ├── xxx.mp4          # 转换后的视频
@@ -90,7 +93,9 @@ CREATE TABLE media (
 
 ---
 
-## 五、系统服务
+## 五、系统服务（旧方式，已停用）
+
+> ⚠️ 已于 2026-12-14 切换为 Docker 部署，见第十五节。以下 systemd 方式仅作历史参考，`child-diary.service` 保持 disabled。
 
 ### 5.1 Flask 应用服务
 
@@ -523,4 +528,70 @@ cp -r uploads/* ../uploads/
 
 ### 14.6 备份目录结构
 
+---
 
+## 十五、Docker 部署（当前方式，2026-12-14 切换）
+
+### 15.1 组成
+
+| 文件 | 作用 |
+|------|------|
+| `Dockerfile` | python:3.13-slim + ffmpeg + imagemagick，非 root（uid 1000）运行 gunicorn |
+| `docker-compose.yml` | app 服务（端口 5000）+ 可选 cloudflared（profile: tunnel） |
+| `Makefile` | 运维命令入口 |
+| `.env.docker` | compose 专用变量（隧道 token），与应用 `.env` 分离 |
+| `data/` | 数据目录：diary.db + uploads（WAL 模式要求库与 -wal/-shm 同目录，故挂目录而非单文件） |
+
+挂载关系：
+
+```
+./data          -> /data            (DATABASE_PATH=/data/diary.db, UPLOAD_FOLDER=/data/uploads)
+./backups       -> /app/backups
+./.env          -> /app/.env        (只读，应用 load_dotenv 读取)
+./.secret_key   -> /app/.secret_key (会话密钥，文件必须已存在)
+```
+
+### 15.2 常用命令
+
+```bash
+cd ~/child-diary
+make up        # 启动（docker compose --env-file .env.docker up -d）
+make rebuild   # 代码更新后重新构建并重启
+make logs      # 跟踪日志
+make ps        # 状态（含 healthcheck）
+make backup    # 容器内执行 backup.py，输出到 backups/
+make down      # 停止（数据不受影响）
+make tunnel    # 可选：启动容器版 Cloudflare Tunnel
+```
+
+> 必须用 `--env-file .env.docker`（Makefile 已封装）：compose 默认会解析项目 `.env`，
+> 密码哈希中的 `$` 会被当作变量插值报警告。
+
+### 15.3 公网访问
+
+宿主机 systemd 的 `cloudflared-tunnel` 指向 `localhost:5000`，容器已发布 5000 端口，
+**隧道无需任何改动**。若想改用容器版隧道：在 `.env.docker` 填 `CLOUDFLARE_TUNNEL_TOKEN`，
+`make tunnel`，Tunnel Public Hostname 改为 `http://app:5000`，并停用宿主机隧道服务。
+
+经隧道访问时建议在 compose 的 environment 中打开 `TRUST_PROXY: "1"`。
+
+### 15.4 备份
+
+- 宿主机 cron（每天 3:00）：`~/backups/child-diary/backup.sh` 已更新为打包 `data/diary.db` 和 `data/uploads/`
+- 容器内增量备份：`make backup`（backup.py 已支持 DATABASE_PATH/UPLOAD_FOLDER 环境变量）
+
+### 15.5 镜像拉取（国内网络）
+
+Docker Hub 直连超时，本次通过镜像源拉取后打 tag：
+
+```bash
+docker pull docker.1ms.run/library/python:3.13-slim
+docker tag docker.1ms.run/library/python:3.13-slim python:3.13-slim
+```
+
+或给 docker daemon 配置 mihomo 代理（127.0.0.1:7897）后直接拉取。
+
+### 15.6 数据迁移记录
+
+原 `~/child-diary/diary.db` 和 `uploads/` 已移入 `data/`（同文件系统 mv，硬链接保留）。
+旧 systemd 服务 `child-diary.service` 已 disabled，勿再启动，避免与容器争抢 5000 端口。

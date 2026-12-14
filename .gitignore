@@ -18,6 +18,9 @@ build/
 uploads/
 static/uploads/
 
+# Docker data directory (database + uploads)
+data/
+
 # Logs
 *.log
 logs/
@@ -38,6 +41,7 @@ Thumbs.db
 
 # Environment variables
 .env
+.env.docker
 .env.local
 .env.production
 .secret_key

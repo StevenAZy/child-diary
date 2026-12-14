@@ -89,7 +89,12 @@ child-diary/
 │   └── login.html            # 登录页面
 ├── static/                   # 静态文件
 │   └── favicon.svg           # 图标
-└── uploads/                  # 上传的媒体文件（不提交到 Git）
+├── Dockerfile                # Docker 镜像定义
+├── docker-compose.yml        # Docker 编排（含可选 cloudflared）
+├── Makefile                  # make up / logs / backup 等运维命令
+└── data/                     # 数据目录（不提交到 Git）
+    ├── diary.db              # SQLite 数据库
+    └── uploads/              # 上传的媒体文件
 ```
 
 ## 🔧 配置说明
@@ -112,7 +117,31 @@ child-diary/
 
 ## 🚀 部署
 
-### 使用 Systemd (Linux)
+### 使用 Docker（推荐）
+
+仓库已包含 `Dockerfile`、`docker-compose.yml` 和 `Makefile`：
+
+```bash
+# 1. 配置 .env（密码哈希）和 .secret_key（会话密钥文件，必须存在）
+cp .env.example .env   # 编辑填入密码哈希
+touch .secret_key      # 或写入随机密钥: python3 -c "import os; print(os.urandom(32).hex())" > .secret_key
+
+# 2. 准备数据目录（已有数据则迁移进去）
+mkdir -p data
+# mv diary.db data/ && mv uploads data/uploads
+
+# 3. 构建并启动
+make up        # 等价于 docker compose --env-file .env.docker up -d --build
+make logs      # 查看日志
+make backup    # 手动备份到 backups/
+```
+
+数据持久化：`data/`（数据库 + uploads）、`backups/`、`.env`、`.secret_key` 均挂载到容器，重建镜像不丢数据。
+
+> 注意：数据库使用 WAL 模式，必须挂载整个目录（不能只挂载 diary.db 单文件）。
+> compose 使用 `--env-file .env.docker`，避免应用 `.env` 中密码哈希的 `$` 被当作变量插值。
+
+### 使用 Systemd (Linux)（旧方式）
 
 创建服务文件 `/etc/systemd/system/child-diary.service`:
 
@@ -140,30 +169,6 @@ WantedBy=multi-user.target
 sudo systemctl daemon-reload
 sudo systemctl enable child-diary
 sudo systemctl start child-diary
-```
-
-### 使用 Docker
-
-```dockerfile
-FROM python:3.11-slim
-
-WORKDIR /app
-
-RUN apt-get update && apt-get install -y ffmpeg && rm -rf /var/lib/apt/lists/*
-
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-COPY . .
-
-EXPOSE 5000
-
-CMD ["gunicorn", "-w", "2", "-b", "0.0.0.0:5000", "app:app"]
-```
-
-```bash
-docker build -t child-diary .
-docker run -p 5000:5000 -v ./uploads:/app/uploads child-diary
 ```
 
 ## 📸 截图

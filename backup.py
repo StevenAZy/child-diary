@@ -24,8 +24,13 @@ from datetime import datetime
 # Configuration
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 BACKUP_DIR = os.path.join(BASE_DIR, 'backups')
-DB_FILE = os.path.join(BASE_DIR, 'diary.db')
-UPLOADS_DIR = os.path.join(BASE_DIR, 'uploads')
+def _resolve_path(value, default):
+    """Same semantics as app.py: absolute as-is, relative to BASE_DIR."""
+    value = (value or '').strip() or default
+    return value if os.path.isabs(value) else os.path.join(BASE_DIR, value)
+
+DB_FILE = _resolve_path(os.environ.get('DATABASE_PATH'), 'diary.db')
+UPLOADS_DIR = _resolve_path(os.environ.get('UPLOAD_FOLDER'), 'uploads')
 TEMPLATES_DIR = os.path.join(BASE_DIR, 'templates')
 STATIC_DIR = os.path.join(BASE_DIR, 'static')
 KEEP_BACKUPS = int(os.environ.get('BACKUP_KEEP', '30'))  # Retention count (hard links make this cheap)

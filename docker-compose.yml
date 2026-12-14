@@ -1,0 +1,39 @@
+services:
+  app:
+    build: .
+    image: child-diary:latest
+    container_name: child-diary
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    # 注意：不用 env_file 引入 .env —— 密码哈希中的 $ 会被 compose 当作变量插值。
+    # .env 以只读方式挂载，由应用内 load_dotenv 读取。
+    environment:
+      DATABASE_PATH: /data/diary.db
+      UPLOAD_FOLDER: /data/uploads
+      # 经 Cloudflare Tunnel 等反向代理访问时设为 1（信任 X-Forwarded-*，
+      # 并将 session cookie 标记为 Secure）。局域网纯 HTTP 访问请注释掉。
+      # TRUST_PROXY: "1"
+    volumes:
+      - ./data:/data                      # diary.db + uploads（WAL 文件必须与库同目录）
+      - ./backups:/app/backups            # backup.py 输出目录
+      - ./.env:/app/.env:ro               # 应用内 load_dotenv 读取
+      - ./.secret_key:/app/.secret_key    # 会话密钥（文件必须已存在）
+
+  # 可选：把 Cloudflare Tunnel 也放进 Docker。
+  # 默认不启动；启用方式：
+  #   1. 在 .env.docker 中设置 CLOUDFLARE_TUNNEL_TOKEN=<你的token>
+  #   2. docker compose --profile tunnel up -d
+  #   3. Tunnel 的 Public Hostname 指向 http://app:5000
+  #   4. 停用宿主机 systemd 的 cloudflared-tunnel，避免重复
+  # 若继续使用宿主机 systemd 隧道（指向 localhost:5000），无需启用此服务。
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: child-diary-tunnel
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --protocol http2 run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      - app
