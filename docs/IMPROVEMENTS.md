@@ -14,11 +14,10 @@
 ## 进度(2026-12-14)
 
 - ✅ **P0 全部完成**:#1 EXIF、#2+#3 视频转换状态机、#4 WAL、#5 删 sanitize
-- ✅ **P1 已完成**:#6 临时日期、#7 HEIC EXIF、#9 限流持久化、#10 cookie/CSRF、#11 分页、#12 保留原图、#13 增量备份、#14 配置对齐、#15 init_db(随 P0 #2+#3 一并解决)
-- ⏸️ **P1 #8 待产品决策**:时间线/uploads 是否要登录才能看(涉及分享便利性 vs 隐私)
+- ✅ **P1 全部完成**:#6 临时日期、#7 HEIC EXIF、#8 隐私(全站登录 + 只读访客角色 + noindex)、#9 限流持久化、#10 cookie/CSRF、#11 分页、#12 保留原图、#13 增量备份、#14 配置对齐、#15 init_db(随 P0 #2+#3 一并解决)
 - ⬜ **P2 未开始**:#16 CSP nonce、#17 JS 去重、#18 测试完善、#19 CI、#20 连接管理
 
-测试:66 个(test_app 61 + test_backup 5),全部通过。每项修复均单独分支 → 测试 → 合并回 improvements/priority-fixes → 删除分支。
+测试:74 个(test_app 69 + test_backup 5),全部通过。每项修复均单独分支 → 测试 → 合并回 improvements/priority-fixes → 删除分支。
 
 ---
 
