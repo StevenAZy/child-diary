@@ -284,28 +284,50 @@ class TestAPI(BaseTestCase):
         self.assertTrue(data['success'])
 
 class TestPagination(BaseTestCase):
-    """Test pagination functionality."""
-    
-    def test_pagination(self):
-        """Test that pagination works."""
+    """Timeline pagination: LIMIT/OFFSET, nav, clamping."""
+
+    def _seed(self, n=25):
         self.login()
-        
-        # Create multiple entries
-        for i in range(25):
-            self.create_entry(
-                title=f'Entry {i}',
-                content=f'Content {i}',
-                entry_date=f'2024-01-{i+1:02d}'
-            )
-        
-        # Test first page
-        response = self.app.get('/')
-        self.assertEqual(response.status_code, 200)
-        self.assertIn('Entry', response.data.decode())
-        
-        # Test pagination parameters
-        response = self.app.get('/?page=2&per_page=10')
-        self.assertEqual(response.status_code, 200)
+        for i in range(n):
+            self.create_entry(title=f'Entry {i}', content=f'Content {i}',
+                              entry_date=f'2024-01-{i+1:02d}')
+
+    def test_pages_split_entries(self):
+        self._seed(25)
+        p1 = self.app.get('/?per_page=10').data.decode()
+        self.assertEqual(p1.count('<h3>'), 10)
+        self.assertIn('Entry 0', p1)
+        self.assertNotIn('Entry 10<', p1)
+        self.assertIn('第 1 / 3 页', p1)
+        p2 = self.app.get('/?page=2&per_page=10').data.decode()
+        self.assertEqual(p2.count('<h3>'), 10)
+        self.assertIn('Entry 10', p2)
+        p3 = self.app.get('/?page=3&per_page=10').data.decode()
+        self.assertEqual(p3.count('<h3>'), 5)
+        self.assertIn('Entry 24', p3)
+
+    def test_single_page_has_no_nav(self):
+        self._seed(5)
+        page = self.app.get('/').data.decode()
+        self.assertEqual(page.count('<h3>'), 5)
+        self.assertNotIn('class="pagination"', page)
+
+    def test_out_of_range_page_clamped(self):
+        self._seed(25)
+        page = self.app.get('/?page=999&per_page=10').data.decode()
+        self.assertEqual(page.count('<h3>'), 5)  # last page
+        self.assertIn('第 3 / 3 页', page)
+
+    def test_per_page_capped_at_100(self):
+        self._seed(5)
+        page = self.app.get('/?per_page=9999').data.decode()
+        self.assertEqual(page.count('<h3>'), 5)
+
+    def test_invalid_page_params_fall_back(self):
+        self._seed(5)
+        resp = self.app.get('/?page=abc&per_page=xyz')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data.decode().count('<h3>'), 5)
 
 class TestSecurityHeaders(BaseTestCase):
     """Test security headers."""

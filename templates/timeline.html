@@ -37,6 +37,9 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
 .media-area{border-radius:16px;overflow:hidden}
 .media-area img{width:100%;display:block;border-radius:16px}
 .media-note{font-size:12px;color:#999;margin-top:4px}
+.pagination{display:flex;justify-content:center;align-items:center;gap:16px;margin:24px 0;font-size:14px;color:#888}
+.pagination a{color:#e8896b;text-decoration:none}
+.pagination .pg-disabled{color:#ccc}
 .media-area video{width:100%;display:block;border-radius:16px;background:#000}
 .media-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
 .media-grid img,.media-grid video{width:100%;aspect-ratio:1;object-fit:cover;border-radius:12px}
@@ -199,6 +202,13 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
     <h2>还没有日记</h2>
     <p>{% if logged_in %}去 <a href="/admin">写日记</a> 记录第一篇{% else %}暂无内容{% endif %}</p>
   </div>
+{% endif %}
+{% if total_pages > 1 %}
+<div class="pagination">
+  {% if page > 1 %}<a href="/?page={{ page - 1 }}&per_page={{ per_page }}">← 较新</a>{% else %}<span class="pg-disabled">← 较新</span>{% endif %}
+  <span>第 {{ page }} / {{ total_pages }} 页 · 共 {{ total_entries }} 篇</span>
+  {% if page < total_pages %}<a href="/?page={{ page + 1 }}&per_page={{ per_page }}">较旧 →</a>{% else %}<span class="pg-disabled">较旧 →</span>{% endif %}
+</div>
 {% endif %}
 </div>
 <div id="lightbox" class="lightbox">
