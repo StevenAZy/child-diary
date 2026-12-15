@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<link rel=icon href=/static/favicon.svg type=image/svg+xml>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>审核 · 小宝的成长日记</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;background:#faf8f5;color:#333;line-height:1.6;-webkit-tap-highlight-color:transparent}
+.container{max-width:600px;margin:0 auto;padding:40px 20px}
+.header{text-align:center;margin-bottom:24px}
+.header h1{font-size:1.8em;color:#e8776f;margin-bottom:8px}
+.header a{color:#999;font-size:0.85em;text-decoration:none;padding:4px 8px}
+.header a:hover{color:#e8776f}
+.tabs{display:flex;gap:8px;margin-bottom:20px}
+.tab{flex:1;padding:10px;border:none;border-radius:10px;background:#fff;color:#999;font-size:0.95em;font-weight:600;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,0.04)}
+.tab.active{background:#e8776f;color:#fff}
+.card{background:#fff;border-radius:16px;padding:20px;box-shadow:0 2px 16px rgba(0,0,0,0.04);margin-bottom:16px}
+.card h2{font-size:1.05em;color:#333;margin-bottom:2px}
+.card .date{color:#e8776f;font-size:0.85em;font-weight:600}
+.card .content{color:#666;font-size:0.9em;margin:8px 0;white-space:pre-wrap}
+.thumbs{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+.thumbs a{width:86px;height:86px;border-radius:8px;overflow:hidden;display:block}
+.thumbs img{width:100%;height:100%;object-fit:cover}
+.actions{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+.btn{padding:9px 18px;border:none;border-radius:10px;font-size:0.9em;font-weight:600;cursor:pointer}
+.btn-ok{background:#e8776f;color:#fff}
+.btn-ok:hover{background:#d4665e}
+.btn-no{background:#f5f0ee;color:#999}
+.btn-no:hover{background:#ece4e1;color:#c62828}
+.btn-edit{background:#f5f0ee;color:#666;text-decoration:none;display:inline-block}
+.btn-batch{width:100%;padding:12px;margin-bottom:16px;background:#e8776f;color:#fff;border:none;border-radius:12px;font-size:1em;font-weight:600;cursor:pointer}
+.btn-batch:hover{background:#d4665e}
+.remaining{font-size:0.8em;color:#c98a3d;margin-top:4px}
+.empty{text-align:center;color:#999;padding:60px 0}
+.badge{background:#fff;color:#e8776f;border-radius:10px;padding:0 6px;font-size:0.85em;margin-left:4px}
+.tab.active .badge{background:rgba(255,255,255,0.25);color:#fff}
+@media(max-width:768px){.container{padding:24px 16px}.header h1{font-size:1.5em}.thumbs a{width:72px;height:72px}}
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <h1>📥 审核 NAS 导入</h1>
+    <a href="/">&larr; 回到时间线</a> · <a href="/admin">写日记</a>
+  </div>
+  <input type="hidden" id="csrfToken" value="{{ csrf_token() }}">
+  <div class="tabs">
+    <button class="tab active" id="tabPending" type="button">待审核<span class="badge">{{ pending|length }}</span></button>
+    <button class="tab" id="tabTrash" type="button">回收站<span class="badge">{{ trash_items|length }}</span></button>
+  </div>
+
+  <div id="secPending">
+    {% if pending %}
+    <button class="btn-batch" id="approveAll" type="button">全部通过（{{ pending|length }} 条）</button>
+    {% for e in pending %}
+    <div class="card">
+      <div class="date">{{ e.entry_date }}{% if e.source == 'nas' %} · 📥 NAS{% endif %}</div>
+      <h2>{{ e.title }}</h2>
+      <div class="content">{{ e.content }}</div>
+      <div class="thumbs">
+        {% for m in media_map.get(e.id, []) %}
+        <a href="/uploads/{{ m.filepath }}" target="_blank" rel="noopener"><img src="/uploads/{{ m.poster or m.filepath }}" alt="{{ m.filename }}" loading="lazy"></a>
+        {% endfor %}
+      </div>
+      <div class="actions">
+        <button class="btn btn-ok" type="button" data-act="approve" data-id="{{ e.id }}">通过</button>
+        <button class="btn btn-no" type="button" data-act="reject" data-id="{{ e.id }}">拒绝</button>
+        <a class="btn btn-edit" href="/edit/{{ e.id }}">编辑</a>
+      </div>
+    </div>
+    {% endfor %}
+    {% else %}
+    <div class="empty">暂无待审核条目 🎉</div>
+    {% endif %}
+  </div>
+
+  <div id="secTrash" style="display:none">
+    {% for item in trash_items %}
+    <div class="card">
+      <div class="date">{{ item.entry.entry_date }}</div>
+      <h2>{{ item.entry.title }}</h2>
+      <div class="content">{{ item.entry.content }}</div>
+      <div class="thumbs">
+        {% for m in media_map.get(item.entry.id, []) %}
+        <a href="/uploads/{{ m.filepath }}" target="_blank" rel="noopener"><img src="/uploads/{{ m.poster or m.filepath }}" alt="{{ m.filename }}" loading="lazy"></a>
+        {% endfor %}
+      </div>
+      <div class="remaining">⏳ {{ item.remaining }}后自动清理</div>
+      <div class="actions">
+        <button class="btn btn-ok" type="button" data-act="restore" data-id="{{ item.entry.id }}">恢复</button>
+        <button class="btn btn-no" type="button" data-act="purge" data-id="{{ item.entry.id }}">永久删除</button>
+      </div>
+    </div>
+    {% endfor %}
+    {% if not trash_items %}<div class="empty">回收站是空的</div>{% endif %}
+  </div>
+</div>
+<script nonce="{{ csp_nonce() }}">
+const csrf = document.getElementById('csrfToken').value;
+const pendingIds = [{% for e in pending %}{{ e.id }},{% endfor %}];
+async function act(url, method, body) {
+  const opt = {method: method || 'POST', headers: {'X-CSRF-Token': csrf}};
+  if (body) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
+  try {
+    const r = await fetch(url, opt);
+    const j = await r.json();
+    if (!r.ok || j.error) { alert(j.error || '操作失败'); return false; }
+    return true;
+  } catch (e) { alert('网络错误'); return false; }
+}
+document.addEventListener('click', async (ev) => {
+  const b = ev.target.closest('button[data-act]');
+  if (!b) return;
+  const id = b.dataset.id, a = b.dataset.act;
+  if (a === 'reject' && !confirm('拒绝后进入回收站，{{ trash_days }} 天内可恢复。确定拒绝？')) return;
+  if (a === 'purge' && !confirm('永久删除该条目及其照片，不可恢复（NAS 原件不受影响）。确定？')) return;
+  b.disabled = true;
+  let ok;
+  if (a === 'purge') ok = await act('/api/entries/' + id, 'DELETE');
+  else ok = await act('/api/review/' + id + '/' + a);
+  if (ok) location.reload(); else b.disabled = false;
+});
+const approveAllBtn = document.getElementById('approveAll');
+if (approveAllBtn) approveAllBtn.addEventListener('click', async () => {
+  if (!confirm('通过全部 ' + pendingIds.length + ' 条待审核条目？')) return;
+  if (await act('/api/review/approve-batch', 'POST', {ids: pendingIds})) location.reload();
+});
+const tp = document.getElementById('tabPending'), tt = document.getElementById('tabTrash');
+const sp = document.getElementById('secPending'), st = document.getElementById('secTrash');
+tp.addEventListener('click', () => { tp.classList.add('active'); tt.classList.remove('active'); sp.style.display = ''; st.style.display = 'none'; });
+tt.addEventListener('click', () => { tt.classList.add('active'); tp.classList.remove('active'); st.style.display = ''; sp.style.display = 'none'; });
+</script>
+</body>
+</html>

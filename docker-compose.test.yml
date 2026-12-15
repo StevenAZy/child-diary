@@ -1,0 +1,36 @@
+# 本地 Docker 联调 override（docs/NAS_AUTO_IMPORT.md §15.4，仅验证用）
+# 与生产并行运行，互不影响：
+#   - 独立项目名 -p child-diary-test（独立网络/容器生命周期）
+#   - 独立容器名 child-diary-test / child-diary-sync-test
+#   - 测试站点端口 5001（生产 5000 不受影响）
+#   - 数据隔离：DB/uploads 用独立 data-test/，inbox 用 fixture（不挂真实 NAS）
+# 用法（或 make nas-test-up / nas-test-down / nas-test-logs）：
+#   docker compose -p child-diary-test --env-file .env.docker \
+#     -f docker-compose.yml -f docker-compose.test.yml --profile nas up -d --build
+services:
+  app:
+    container_name: child-diary-test
+    ports: !override
+      - "5001:5000"
+    environment:
+      DATABASE_PATH: /data-test/diary.db
+      UPLOAD_FOLDER: /data-test/uploads
+      # 联调专用测试账号（勿用于生产）；$$ 转义防止 compose 插值
+      ADMIN_PASSWORD_HASH: "scrypt:32768:8:1$$bnhTpxlmPdF7WSpu$$59df2610b60b4e87546d32b8aa748a841f988481e7b4d0abd64842709d2df2cd6212352702efd241ee711ccb4e536c96e05232e41f20ac5368dbb8bb9f2036c9"
+      VIEWER_PASSWORD_HASH: "scrypt:32768:8:1$$FtucdUwzPTS15QUd$$98249852e97f23743fd6c61589966bcff16e6ddeb1b3f26acb445e3454538ce122388b0c61edddba15e6ec38e8b8fa165c813d54f8896c80c1c6ffd524358ea6"
+      SECRET_KEY: nas-test-secret-key
+    volumes:
+      - ./data-test:/data-test
+
+  nas-sync:
+    container_name: child-diary-sync-test
+    environment:
+      DATABASE_PATH: /data-test/diary.db
+      UPLOAD_FOLDER: /data-test/uploads
+      NAS_INBOX_PATH: /fixture-inbox
+      NAS_SYNC_INTERVAL: "30"
+      NAS_SYNC_ENABLED: "1"
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data-test:/data-test
+      - ./tests/fixtures/nas-inbox:/fixture-inbox:ro

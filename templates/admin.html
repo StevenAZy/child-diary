@@ -58,6 +58,7 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
   <div class="header">
     <h1>写一篇新日记</h1>
     <a href="/">&larr; 回到时间线</a>
+    <a href="/admin/review">📥 审核{% if pending_count %} ({{ pending_count }}){% endif %}</a>
   </div>
   <div id="msg" class="msg"></div>
   <div class="form-card">

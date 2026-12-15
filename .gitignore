@@ -57,6 +57,10 @@ DEPLOYMENT.md.bak
 .coverage
 htmlcov/
 
+# NAS 联调 fixture（含真实孩子照片，绝不提交）与隔离测试数据
+tests/fixtures/nas-inbox/
+data-test/
+
 # Deployment
 *.service
 *.timer

@@ -246,8 +246,13 @@ def validate_file_content(file_data, expected_ext):
 # Do not add input-side blacklist sanitization: it is bypassable and corrupts
 # legitimate text containing angle brackets.
 
-def extract_image_date(file_path):
-    """Extract capture date from image EXIF data"""
+def extract_image_date(file_path, allow_fallback=True):
+    """Extract capture date from image EXIF data.
+
+    allow_fallback=False (NAS sync): EXIF + bounded filename date only.
+    No timestamp/ctime fallbacks — a copied old file must never be
+    mistaken for a new photo (docs/NAS_AUTO_IMPORT.md §6).
+    """
     if not HAS_PIL:
         return None
     
@@ -281,10 +286,19 @@ def extract_image_date(file_path):
         import re
         
         # Look for patterns like IMG_20240101_123456 or 20240101_123456
-        date_match = re.search(r'(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])', filename)
+        # Strict mode requires digit boundaries so long digit runs
+        # (e.g. millisecond timestamps) are not misread as dates.
+        if allow_fallback:
+            date_pattern = r'(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])'
+        else:
+            date_pattern = r'(?<!\d)(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)'
+        date_match = re.search(date_pattern, filename)
         if date_match:
             year, month, day = date_match.groups()
             return f'{year}-{month}-{day}'
+        
+        if not allow_fallback:
+            return None
         
         # Look for timestamp patterns like 155746885575_IMG_8430.jpg
         # This could be a Unix timestamp in various formats
@@ -548,6 +562,68 @@ def init_db():
     cols = [r[1] for r in db.execute('PRAGMA table_info(media)')]
     if 'status' not in cols:
         db.execute("ALTER TABLE media ADD COLUMN status TEXT NOT NULL DEFAULT 'ready'")
+    
+    # NAS auto-import migrations (docs/NAS_AUTO_IMPORT.md §5, additive only)
+    ecols = [r[1] for r in db.execute('PRAGMA table_info(entries)')]
+    if 'source' not in ecols:
+        db.execute("ALTER TABLE entries ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
+    if 'status' not in ecols:
+        db.execute("ALTER TABLE entries ADD COLUMN status TEXT NOT NULL DEFAULT 'published'")
+    if 'trashed_at' not in ecols:
+        db.execute('ALTER TABLE entries ADD COLUMN trashed_at TIMESTAMP')
+    if 'content_auto' not in ecols:
+        db.execute('ALTER TABLE entries ADD COLUMN content_auto INTEGER NOT NULL DEFAULT 0')
+    if 'source_hash' not in cols:
+        db.execute("ALTER TABLE media ADD COLUMN source_hash TEXT DEFAULT ''")
+    if 'source_path' not in cols:
+        db.execute("ALTER TABLE media ADD COLUMN source_path TEXT DEFAULT ''")
+    if 'phash' not in cols:
+        db.execute("ALTER TABLE media ADD COLUMN phash TEXT DEFAULT ''")
+    db.execute('CREATE INDEX IF NOT EXISTS idx_entries_status ON entries(status)')
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_media_source_hash "
+               "ON media(source_hash) WHERE source_hash != ''")
+    db.execute('''CREATE TABLE IF NOT EXISTS nas_face_refs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        label TEXT DEFAULT '',
+        embedding BLOB NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+    db.execute('''CREATE TABLE IF NOT EXISTS nas_face_cache (
+        source_hash TEXT PRIMARY KEY,
+        source_path TEXT DEFAULT '',
+        has_face INTEGER NOT NULL,
+        matched INTEGER NOT NULL,
+        similarity REAL DEFAULT 0,
+        embeddings BLOB DEFAULT '',
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+    db.execute('''CREATE TABLE IF NOT EXISTS nas_sync_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        last_scan_at TIMESTAMP,
+        last_success_at TIMESTAMP,
+        cursor TEXT DEFAULT '',
+        status TEXT DEFAULT 'idle',
+        message TEXT DEFAULT '',
+        imported_total INTEGER DEFAULT 0,
+        skipped_total INTEGER DEFAULT 0,
+        last_notify_at TIMESTAMP,
+        last_full_scan_at TIMESTAMP
+    )''')
+    scols = [r[1] for r in db.execute('PRAGMA table_info(nas_sync_state)')]
+    if 'last_notify_at' not in scols:
+        db.execute('ALTER TABLE nas_sync_state ADD COLUMN last_notify_at TIMESTAMP')
+    if 'last_full_scan_at' not in scols:
+        db.execute('ALTER TABLE nas_sync_state ADD COLUMN last_full_scan_at TIMESTAMP')
+    db.execute('''CREATE TABLE IF NOT EXISTS nas_import_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_path TEXT NOT NULL,
+        source_hash TEXT NOT NULL,
+        entry_id INTEGER,
+        action TEXT NOT NULL,
+        detail TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+    db.execute('CREATE INDEX IF NOT EXISTS idx_nas_import_log_hash ON nas_import_log(source_hash)')
     
     # Add indexes for better performance
     db.execute('CREATE INDEX IF NOT EXISTS idx_entries_entry_date ON entries(entry_date)')
@@ -814,10 +890,10 @@ def timeline():
     page = max(1, request.args.get('page', 1, type=int))
     per_page = min(100, max(1, request.args.get('per_page', 50, type=int)))
     db = get_db()
-    total = db.execute('SELECT COUNT(*) FROM entries').fetchone()[0]
+    total = db.execute("SELECT COUNT(*) FROM entries WHERE status='published'").fetchone()[0]
     total_pages = max(1, (total + per_page - 1) // per_page)
     page = min(page, total_pages)
-    entries = db.execute('SELECT * FROM entries ORDER BY entry_date ASC, id ASC LIMIT ? OFFSET ?',
+    entries = db.execute("SELECT * FROM entries WHERE status='published' ORDER BY entry_date ASC, id ASC LIMIT ? OFFSET ?",
                          (per_page, (page - 1) * per_page)).fetchall()
     ids = [e['id'] for e in entries]
     media_by_entry = {}
@@ -1079,7 +1155,7 @@ def update_entry(eid):
         exists = db.execute('SELECT 1 FROM entries WHERE id=?', (eid,)).fetchone()
         if not exists:
             return jsonify({'error':'日记不存在'}), 404
-        db.execute('UPDATE entries SET title=?, content=?, entry_date=? WHERE id=?',
+        db.execute('UPDATE entries SET title=?, content=?, entry_date=?, content_auto=0 WHERE id=?',
                    (title, content, entry_date, eid))
         db.commit()
     except Exception as e:
@@ -1179,7 +1255,115 @@ def delete_entry(eid):
 def serve_upload(fn):
     if not is_logged_in():
         return redirect('/login')
+    # Media of pending/trashed entries is admin-only (docs §5): viewers must
+    # never see unreviewed imports. Entry id is the first path segment.
+    head = fn.split('/', 1)[0]
+    if head.isdigit():
+        row = get_db().execute('SELECT status FROM entries WHERE id=?', (head,)).fetchone()
+        if row and row['status'] != 'published' and not session.get('auth'):
+            return Response('Not Found', status=404)
     return send_from_directory(app.config['UPLOAD_FOLDER'], fn)
+
+# ---- NAS import review (docs/NAS_AUTO_IMPORT.md §9) ----
+
+def _review_media_map(db, entries):
+    ids = [e['id'] for e in entries]
+    out = {}
+    if ids:
+        ph = ','.join('?' * len(ids))
+        for m in db.execute(f'SELECT * FROM media WHERE entry_id IN ({ph}) ORDER BY id ASC', ids):
+            out.setdefault(m['entry_id'], []).append(m)
+    return out
+
+@app.route('/admin/review')
+def review_page():
+    if not session.get('auth'):
+        return redirect('/login')
+    db = get_db()
+    pending = db.execute("SELECT * FROM entries WHERE status='pending' ORDER BY entry_date DESC, id DESC").fetchall()
+    trashed = db.execute("SELECT * FROM entries WHERE status='trashed' ORDER BY trashed_at DESC, id DESC").fetchall()
+    media_map = _review_media_map(db, list(pending) + list(trashed))
+    trash_days = int(os.environ.get('NAS_TRASH_DAYS', '3'))
+    trash_items = []
+    now = datetime.now()
+    for e in trashed:
+        remaining = f'{trash_days} 天内'
+        try:
+            t = datetime.strptime((e['trashed_at'] or '')[:19], '%Y-%m-%d %H:%M:%S')
+            left = t + timedelta(days=trash_days) - now
+            if left.total_seconds() <= 0:
+                remaining = '即将清理'
+            else:
+                hours = int(left.total_seconds() // 3600)
+                remaining = f'{hours // 24} 天 {hours % 24} 小时' if hours >= 24 else f'{max(1, hours)} 小时'
+        except ValueError:
+            pass
+        trash_items.append({'entry': e, 'remaining': remaining})
+    return render_template('review.html', pending=pending, trash_items=trash_items,
+                           media_map=media_map, trash_days=trash_days, now=now)
+
+def _review_action(eid, action):
+    if not session.get('auth'):
+        return jsonify({'error': 'unauthorized'}), 401
+    if not validate_csrf():
+        return jsonify({'error': 'CSRF token 无效'}), 403
+    db = get_db()
+    e = db.execute('SELECT * FROM entries WHERE id=?', (eid,)).fetchone()
+    if not e:
+        return jsonify({'error': '条目不存在'}), 404
+    if action == 'approve' and e['status'] in ('pending', 'trashed'):
+        db.execute("UPDATE entries SET status='published', trashed_at=NULL WHERE id=?", (eid,))
+    elif action == 'reject' and e['status'] == 'pending':
+        db.execute("UPDATE entries SET status='trashed', trashed_at=? WHERE id=?",
+                   (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), eid))
+    elif action == 'restore' and e['status'] == 'trashed':
+        db.execute("UPDATE entries SET status='pending', trashed_at=NULL WHERE id=?", (eid,))
+    else:
+        return jsonify({'error': '当前状态不允许该操作'}), 400
+    db.commit()
+    app.logger.info(f'Review {action}: entry {eid}')
+    return jsonify({'success': True})
+
+@app.route('/api/review/<int:eid>/approve', methods=['POST'])
+def review_approve(eid):
+    return _review_action(eid, 'approve')
+
+@app.route('/api/review/<int:eid>/reject', methods=['POST'])
+def review_reject(eid):
+    return _review_action(eid, 'reject')
+
+@app.route('/api/review/<int:eid>/restore', methods=['POST'])
+def review_restore(eid):
+    return _review_action(eid, 'restore')
+
+@app.route('/api/review/approve-batch', methods=['POST'])
+def review_approve_batch():
+    if not session.get('auth'):
+        return jsonify({'error': 'unauthorized'}), 401
+    if not validate_csrf():
+        return jsonify({'error': 'CSRF token 无效'}), 403
+    ids = (request.get_json() or {}).get('ids') or []
+    if not isinstance(ids, list) or not all(isinstance(i, int) for i in ids):
+        return jsonify({'error': '参数无效'}), 400
+    db = get_db()
+    n = 0
+    for eid in ids:
+        cur = db.execute("UPDATE entries SET status='published', trashed_at=NULL "
+                         "WHERE id=? AND status IN ('pending','trashed')", (eid,))
+        n += cur.rowcount
+    db.commit()
+    return jsonify({'success': True, 'approved': n})
+
+@app.context_processor
+def inject_pending_count():
+    """Admin nav badge: number of entries awaiting review."""
+    if not session.get('auth'):
+        return {'pending_count': 0}
+    try:
+        n = get_db().execute("SELECT COUNT(*) FROM entries WHERE status='pending'").fetchone()[0]
+        return {'pending_count': n}
+    except Exception:
+        return {'pending_count': 0}
 
 @app.route('/robots.txt')
 def robots():
@@ -1228,8 +1412,11 @@ def add_security_headers(response):
 
 # Ensure schema exists and recover interrupted video conversions even when
 # served by gunicorn (which imports the module without running __main__).
+# The NAS sync worker imports this module too; it sets NAS_SYNC_WORKER=1 so
+# recovery threads are not spawned inside the worker (docs §6).
 init_db()
-recover_pending_conversions()
+if not os.environ.get('NAS_SYNC_WORKER'):
+    recover_pending_conversions()
 
 if __name__ == '__main__':
     os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)

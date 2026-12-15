@@ -20,6 +20,30 @@ services:
       - ./.env:/app/.env:ro               # 应用内 load_dotenv 读取
       - ./.secret_key:/app/.secret_key    # 会话密钥（文件必须已存在）
 
+  # NAS 自动导入 worker（docs/NAS_AUTO_IMPORT.md）。
+  # 默认不启用：make nas-up 开启；make nas-down 停用（即回滚开关）。
+  nas-sync:
+    build:
+      context: .
+      dockerfile: Dockerfile.sync
+    image: child-diary-sync:latest
+    container_name: child-diary-sync
+    profiles: ["nas"]
+    restart: unless-stopped
+    environment:
+      DATABASE_PATH: /data/diary.db
+      UPLOAD_FOLDER: /data/uploads
+      NAS_SYNC_ENABLED: "1"
+      NAS_INBOX_PATH: /nas-inbox
+      TZ: Asia/Shanghai                # 夜间窗口/全量时刻按本地时区判断
+    volumes:
+      - ./data:/data                      # 与 app 共享 SQLite（WAL）
+      - ./data/nas-inbox:/nas-inbox:ro    # sshfs 只读挂载视图
+      - ./.env:/app/.env:ro               # NAS_NOTIFY_* 等配置
+      - /etc/localtime:/etc/localtime:ro  # 容器内 datetime.now() 用本地时区
+    depends_on:
+      - app
+
   # 可选：把 Cloudflare Tunnel 也放进 Docker。
   # 默认不启动；启用方式：
   #   1. 在 .env.docker 中设置 CLOUDFLARE_TUNNEL_TOKEN=<你的token>
