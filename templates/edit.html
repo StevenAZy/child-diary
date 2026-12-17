@@ -106,12 +106,14 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
     <button class="btn" id="saveBtn">保存修改</button>
   </div>
 </div>
-<script src="/static/upload.js" nonce="{{ csp_nonce() }}">
-// CSP-safe event wiring (no inline onclick)
+<script src="/static/upload.js" nonce="{{ csp_nonce() }}"></script>
+<script nonce="{{ csp_nonce() }}">
+const eid={{ entry.id }};
+// 事件绑定（必须在独立 nonce 脚本中，带 src 的 script 会忽略内联内容）
 document.getElementById('saveBtn').addEventListener('click', save);
 document.getElementById('summarizeBtn').addEventListener('click', async () => {
   const btn = document.getElementById('summarizeBtn');
-  if (!confirm('用 AI 根据当前照片生成总结？将覆盖内容框。')) return;
+  if (!confirm('用 AI 根据当前照片生成总结？将覆盖标题和内容框。')) return;
   btn.disabled = true; btn.textContent = '生成中...';
   try {
     const r = await fetch('/api/review/' + eid + '/summarize', {
@@ -130,9 +132,6 @@ document.addEventListener('click', e => {
   const b = e.target.closest('button.del');
   if (b) delMedia(b.dataset.mid);
 });
-</script>
-<script nonce="{{ csp_nonce() }}">
-const eid={{ entry.id }};
 const pw=document.getElementById('progressWrap'),pb=document.getElementById('progressBar');
 const queue=createFileQueue({});
 initDropZone(queue);
