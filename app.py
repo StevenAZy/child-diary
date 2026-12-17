@@ -367,7 +367,11 @@ def extract_image_date(file_path, allow_fallback=True):
         return None
 
 def extract_video_date(file_path):
-    """Extract creation date from video metadata using ffprobe"""
+    """Extract creation date from video metadata using ffprobe.
+
+    ffprobe 在 sshfs 等慢挂载上可能超时/失败；绝不能因此跳过文件名日期兜底
+    （否则 NAS 视频大量被误判为 no_date，docs §6）。
+    """
     try:
         # Use ffprobe to get video metadata
         result = subprocess.run(
@@ -403,19 +407,20 @@ def extract_video_date(file_path):
                                     continue
                         except Exception:
                             continue
-        
-        # Fallback: try to get from filename
-        filename = os.path.basename(file_path)
-        import re
-        date_match = re.search(r'(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])', filename)
-        if date_match:
-            year, month, day = date_match.groups()
-            return f'{year}-{month}-{day}'
-        
-        return None
     except Exception as e:
-        app.logger.error(f'Error extracting video date: {e}')
-        return None
+        # ffprobe 缺失/超时/解析失败：落到下面的文件名日期兜底，不中断。
+        app.logger.warning('ffprobe date extract failed for %s: %s', file_path, e)
+
+    # Fallback: try to get from filename (strict digit boundaries, like
+    # extract_image_date 的 strict 模式，避免误读长数字串)。
+    filename = os.path.basename(file_path)
+    import re
+    date_match = re.search(r'(?<!\d)(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)', filename)
+    if date_match:
+        year, month, day = date_match.groups()
+        return f'{year}-{month}-{day}'
+
+    return None
 
 def extract_media_date(file_path, file_ext):
     """Extract date from media file (image or video)"""
@@ -950,20 +955,8 @@ def save_uploaded_files(eid, files):
     earliest = min(extracted_dates) if extracted_dates else None
     return count, earliest, duplicates
 
-@app.route('/')
-def timeline():
-    # Private site: browsing requires login (admin or viewer).
-    if not is_logged_in():
-        return redirect('/login')
-    # Paginate so the page stays fast as the diary grows over the years.
-    page = max(1, request.args.get('page', 1, type=int))
-    per_page = min(100, max(1, request.args.get('per_page', 50, type=int)))
-    db = get_db()
-    total = db.execute("SELECT COUNT(*) FROM entries WHERE status='published'").fetchone()[0]
-    total_pages = max(1, (total + per_page - 1) // per_page)
-    page = min(page, total_pages)
-    entries = db.execute("SELECT * FROM entries WHERE status='published' ORDER BY entry_date ASC, id ASC LIMIT ? OFFSET ?",
-                         (per_page, (page - 1) * per_page)).fetchall()
+def _entry_media_map(db, entries):
+    """Attach media lists to entries (timeline rendering)."""
     ids = [e['id'] for e in entries]
     media_by_entry = {}
     if ids:
@@ -972,10 +965,39 @@ def timeline():
             f'SELECT * FROM media WHERE entry_id IN ({placeholders}) ORDER BY id ASC', ids).fetchall()
         for m in media_rows:
             media_by_entry.setdefault(m['entry_id'], []).append(m)
-    result = [{'entry': e, 'media': media_by_entry.get(e['id'], [])} for e in entries]
+    return [{'entry': e, 'media': media_by_entry.get(e['id'], [])} for e in entries]
+
+
+@app.route('/')
+def timeline():
+    # Private site: browsing requires login (admin or viewer).
+    if not is_logged_in():
+        return redirect('/login')
+    # 首页只渲染首批（默认 50 条），后续由 /api/timeline 无限滚动加载。
+    per_page = min(100, max(1, request.args.get('per_page', 50, type=int)))
+    db = get_db()
+    total = db.execute("SELECT COUNT(*) FROM entries WHERE status='published'").fetchone()[0]
+    entries = db.execute("SELECT * FROM entries WHERE status='published' ORDER BY entry_date ASC, id ASC LIMIT ?",
+                         (per_page,)).fetchall()
+    result = _entry_media_map(db, entries)
     return render_template('timeline.html', entries=result, logged_in=is_logged_in(),
                            is_admin=bool(session.get('auth')),
-                           page=page, per_page=per_page, total_pages=total_pages, total_entries=total)
+                           per_page=per_page, total_entries=total)
+
+
+@app.route('/api/timeline')
+def timeline_fragment():
+    """无限滚动：返回指定 offset 之后的一批时间线条目（HTML 片段）。"""
+    if not is_logged_in():
+        return jsonify({'error': 'unauthorized'}), 401
+    offset = max(0, request.args.get('offset', 0, type=int))
+    limit = min(100, max(1, request.args.get('limit', 50, type=int)))
+    db = get_db()
+    entries = db.execute("SELECT * FROM entries WHERE status='published' ORDER BY entry_date ASC, id ASC LIMIT ? OFFSET ?",
+                         (limit, offset)).fetchall()
+    result = _entry_media_map(db, entries)
+    return render_template('_timeline_items.html', entries=result, start_index=offset,
+                           is_admin=bool(session.get('auth')))
 
 @app.route('/login', methods=['GET','POST'])
 def login():
@@ -1624,7 +1646,8 @@ def nas_reset_cache():
         return jsonify({'error': 'CSRF token 无效'}), 403
     db = get_db()
     db.execute('DELETE FROM nas_face_cache')
-    db.execute("DELETE FROM nas_import_log WHERE action IN ('no_face','not_child')")
+    # no_date/failed 也可能因 ffprobe/抽帧超时（慢挂载）而误判，一并清除重试。
+    db.execute("DELETE FROM nas_import_log WHERE action IN ('no_face','not_child','no_date','failed')")
     db.execute('INSERT OR IGNORE INTO nas_sync_state (id) VALUES (1)')
     db.execute("UPDATE nas_sync_state SET cursor='', last_full_scan_at=NULL, manual_trigger=1 WHERE id=1")
     db.commit()

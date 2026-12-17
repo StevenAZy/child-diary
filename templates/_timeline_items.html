@@ -1,0 +1,66 @@
+{% macro media_block(media) %}
+{% if media %}
+<div class="media-area">
+  {% if media|length == 1 %}
+    {% set m = media[0] %}
+    {% if m.media_type == 'video' %}
+      {% if m.poster %}<video controls preload="metadata" playsinline poster="/uploads/{{ m.poster }}"><source src="/uploads/{{ m.filepath }}">{% else %}{% set _thumb = m.filepath.rsplit(".", 1)[0] + "_thumb.jpg" %}<video controls preload="metadata" playsinline poster="/uploads/{{ _thumb }}"><source src="/uploads/{{ m.filepath }}">{% endif %}</video>{% if m.status == 'pending' %}<div class="media-note">⏳ 视频处理中…</div>{% elif m.status == 'failed' %}<div class="media-note">⚠️ 视频转换失败，可能无法播放</div>{% endif %}
+    {% else %}
+      <a class="lightbox-link" href="/uploads/{{ m.filepath }}">{% if m.poster %}<img src="/uploads/{{ m.poster }}" alt="{{ m.filename }}" loading="lazy">{% else %}<img src="/uploads/{{ m.filepath }}" alt="{{ m.filename }}" loading="lazy">{% endif %}</a>
+    {% endif %}
+  {% else %}
+    <div class="media-grid">
+    {% for m in media %}
+      {% if m.media_type == 'video' %}
+        {% if m.poster %}<video controls preload="metadata" playsinline poster="/uploads/{{ m.poster }}"><source src="/uploads/{{ m.filepath }}">{% else %}{% set _thumb = m.filepath.rsplit(".", 1)[0] + "_thumb.jpg" %}<video controls preload="metadata" playsinline poster="/uploads/{{ _thumb }}"><source src="/uploads/{{ m.filepath }}">{% endif %}</video>{% if m.status == 'pending' %}<div class="media-note">⏳ 视频处理中…</div>{% elif m.status == 'failed' %}<div class="media-note">⚠️ 视频转换失败，可能无法播放</div>{% endif %}
+      {% else %}
+        <a class="lightbox-link" href="/uploads/{{ m.filepath }}">{% if m.poster %}<img src="/uploads/{{ m.poster }}" alt="{{ m.filename }}" loading="lazy">{% else %}<img src="/uploads/{{ m.filepath }}" alt="{{ m.filename }}" loading="lazy">{% endif %}</a>
+      {% endif %}
+    {% endfor %}
+    </div>
+  {% endif %}
+</div>
+{% endif %}
+{% endmacro %}
+
+{% for item in entries %}
+  {% set entry = item.entry %}
+  {% set media = item.media %}
+  {% if (loop.index0 + start_index) % 2 == 0 %}
+    <div class="tl-item">
+      <div class="side-l">
+        <div class="card">
+          {% if is_admin %}
+          <div class="card-actions">
+            <a href="/edit/{{ entry.id }}" class="edit-btn" title="编辑">✎</a>
+            <button class="del-btn" data-id="{{ entry.id }}" title="删除">×</button>
+          </div>
+          {% endif %}
+          <span class="date">{{ entry.entry_date }}{% if entry.source == 'nas' %} <span title="NAS 自动导入">📥</span>{% endif %}</span>
+          <h3>{{ entry.title }}</h3>
+          <p>{{ entry.content | nl2br }}</p>
+        </div>
+      </div>
+      <div class="center"><div class="dot"></div></div>
+      <div class="side-r">{{ media_block(media) }}</div>
+    </div>
+  {% else %}
+    <div class="tl-item">
+      <div class="side-l">{{ media_block(media) }}</div>
+      <div class="center"><div class="dot"></div></div>
+      <div class="side-r">
+        <div class="card">
+          {% if is_admin %}
+          <div class="card-actions">
+            <a href="/edit/{{ entry.id }}" class="edit-btn" title="编辑">✎</a>
+            <button class="del-btn" data-id="{{ entry.id }}" title="删除">×</button>
+          </div>
+          {% endif %}
+          <span class="date">{{ entry.entry_date }}{% if entry.source == 'nas' %} <span title="NAS 自动导入">📥</span>{% endif %}</span>
+          <h3>{{ entry.title }}</h3>
+          <p>{{ entry.content | nl2br }}</p>
+        </div>
+      </div>
+    </div>
+  {% endif %}
+{% endfor %}

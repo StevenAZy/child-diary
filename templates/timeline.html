@@ -8,7 +8,7 @@
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;background:#faf8f5;color:#333;line-height:1.6;-webkit-tap-highlight-color:transparent}
-.nav{text-align:center;padding:12px 20px 0}
+.nav{position:sticky;top:0;z-index:100;text-align:center;padding:10px 20px;background:rgba(250,248,245,0.92);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border-bottom:1px solid rgba(0,0,0,0.04)}
 .nav a{color:#999;font-size:0.85em;text-decoration:none;margin:0 8px;padding:4px 8px}
 .nav a:hover,.nav a:active{color:#e8776f}
 .header{text-align:center;padding:32px 20px 40px}
@@ -37,21 +37,20 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
 .media-area{border-radius:16px;overflow:hidden}
 .media-area img{width:100%;display:block;border-radius:16px}
 .media-note{font-size:12px;color:#999;margin-top:4px}
-.pagination{display:flex;justify-content:center;align-items:center;gap:16px;margin:24px 0;font-size:14px;color:#888}
-.pagination a{color:#e8896b;text-decoration:none}
-.pagination .pg-disabled{color:#ccc}
 .media-area video{width:100%;display:block;border-radius:16px;background:#000}
 .media-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
 .media-grid img,.media-grid video{width:100%;aspect-ratio:1;object-fit:cover;border-radius:12px}
 .empty{text-align:center;padding:100px 20px;color:#bbb}
 .empty h2{font-size:1.5em;margin-bottom:12px}
 .empty a{color:#e8776f;text-decoration:none}
+.tl-loading{text-align:center;padding:24px 20px;color:#bbb;font-size:0.9em}
+.tl-loading.end{color:#ccc}
 
 @media(max-width:768px){
   .header{padding:24px 16px 24px}
   .header h1{font-size:1.6em}
   .header p{font-size:0.85em}
-  .nav{padding:8px 16px 0}
+  .nav{padding:8px 16px}
   .nav a{font-size:0.9em;padding:6px 12px}
 
   .timeline{padding:12px 12px 60px}
@@ -109,108 +108,17 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
   <h1>小宝的成长日记</h1>
   <p>记录每一个珍贵的瞬间</p>
 </div>
-<div class="timeline">
+<div class="timeline" id="timeline" data-offset="{{ entries|length }}" data-total="{{ total_entries }}" data-limit="{{ per_page }}">
 {% if entries %}
-  {% for item in entries %}
-    {% set entry = item.entry %}
-    {% set media = item.media %}
-    {% if loop.index0 % 2 == 0 %}
-    <div class="tl-item">
-      <div class="side-l">
-        <div class="card">
-          {% if is_admin %}
-          <div class="card-actions">
-            <a href="/edit/{{ entry.id }}" class="edit-btn" title="编辑">✎</a>
-            <button class="del-btn" data-id="{{ entry.id }}" title="删除">×</button>
-          </div>
-          {% endif %}
-          <span class="date">{{ entry.entry_date }}{% if entry.source == 'nas' %} <span title="NAS 自动导入">📥</span>{% endif %}</span>
-          <h3>{{ entry.title }}</h3>
-          <p>{{ entry.content | nl2br }}</p>
-        </div>
-      </div>
-      <div class="center"><div class="dot"></div></div>
-      <div class="side-r">
-        {% if media %}
-        <div class="media-area">
-          {% if media|length == 1 %}
-            {% set m = media[0] %}
-            {% if m.media_type == 'video' %}
-              {% if m.poster %}<video controls preload="metadata" playsinline poster="/uploads/{{ m.poster }}"><source src="/uploads/{{ m.filepath }}">{% else %}{% set _thumb = m.filepath.rsplit(".", 1)[0] + "_thumb.jpg" %}<video controls preload="metadata" playsinline poster="/uploads/{{ _thumb }}"><source src="/uploads/{{ m.filepath }}">{% endif %}</video>{% if m.status == 'pending' %}<div class="media-note">⏳ 视频处理中…</div>{% elif m.status == 'failed' %}<div class="media-note">⚠️ 视频转换失败，可能无法播放</div>{% endif %}
-            {% else %}
-              <a class="lightbox-link" href="/uploads/{{ m.filepath }}">{% if m.poster %}<img src="/uploads/{{ m.poster }}" alt="{{ m.filename }}" loading="lazy">{% else %}<img src="/uploads/{{ m.filepath }}" alt="{{ m.filename }}" loading="lazy">{% endif %}</a>
-            {% endif %}
-          {% else %}
-            <div class="media-grid">
-            {% for m in media %}
-              {% if m.media_type == 'video' %}
-                {% if m.poster %}<video controls preload="metadata" playsinline poster="/uploads/{{ m.poster }}"><source src="/uploads/{{ m.filepath }}">{% else %}{% set _thumb = m.filepath.rsplit(".", 1)[0] + "_thumb.jpg" %}<video controls preload="metadata" playsinline poster="/uploads/{{ _thumb }}"><source src="/uploads/{{ m.filepath }}">{% endif %}</video>{% if m.status == 'pending' %}<div class="media-note">⏳ 视频处理中…</div>{% elif m.status == 'failed' %}<div class="media-note">⚠️ 视频转换失败，可能无法播放</div>{% endif %}
-              {% else %}
-                <a class="lightbox-link" href="/uploads/{{ m.filepath }}">{% if m.poster %}<img src="/uploads/{{ m.poster }}" alt="{{ m.filename }}" loading="lazy">{% else %}<img src="/uploads/{{ m.filepath }}" alt="{{ m.filename }}" loading="lazy">{% endif %}</a>
-              {% endif %}
-            {% endfor %}
-            </div>
-          {% endif %}
-        </div>
-        {% endif %}
-      </div>
-    </div>
-    {% else %}
-    <div class="tl-item">
-      <div class="side-l">
-        {% if media %}
-        <div class="media-area">
-          {% if media|length == 1 %}
-            {% set m = media[0] %}
-            {% if m.media_type == 'video' %}
-              {% if m.poster %}<video controls preload="metadata" playsinline poster="/uploads/{{ m.poster }}"><source src="/uploads/{{ m.filepath }}">{% else %}{% set _thumb = m.filepath.rsplit(".", 1)[0] + "_thumb.jpg" %}<video controls preload="metadata" playsinline poster="/uploads/{{ _thumb }}"><source src="/uploads/{{ m.filepath }}">{% endif %}</video>{% if m.status == 'pending' %}<div class="media-note">⏳ 视频处理中…</div>{% elif m.status == 'failed' %}<div class="media-note">⚠️ 视频转换失败，可能无法播放</div>{% endif %}
-            {% else %}
-              <a class="lightbox-link" href="/uploads/{{ m.filepath }}">{% if m.poster %}<img src="/uploads/{{ m.poster }}" alt="{{ m.filename }}" loading="lazy">{% else %}<img src="/uploads/{{ m.filepath }}" alt="{{ m.filename }}" loading="lazy">{% endif %}</a>
-            {% endif %}
-          {% else %}
-            <div class="media-grid">
-            {% for m in media %}
-              {% if m.media_type == 'video' %}
-                {% if m.poster %}<video controls preload="metadata" playsinline poster="/uploads/{{ m.poster }}"><source src="/uploads/{{ m.filepath }}">{% else %}{% set _thumb = m.filepath.rsplit(".", 1)[0] + "_thumb.jpg" %}<video controls preload="metadata" playsinline poster="/uploads/{{ _thumb }}"><source src="/uploads/{{ m.filepath }}">{% endif %}</video>{% if m.status == 'pending' %}<div class="media-note">⏳ 视频处理中…</div>{% elif m.status == 'failed' %}<div class="media-note">⚠️ 视频转换失败，可能无法播放</div>{% endif %}
-              {% else %}
-                <a class="lightbox-link" href="/uploads/{{ m.filepath }}">{% if m.poster %}<img src="/uploads/{{ m.poster }}" alt="{{ m.filename }}" loading="lazy">{% else %}<img src="/uploads/{{ m.filepath }}" alt="{{ m.filename }}" loading="lazy">{% endif %}</a>
-              {% endif %}
-            {% endfor %}
-            </div>
-          {% endif %}
-        </div>
-        {% endif %}
-      </div>
-      <div class="center"><div class="dot"></div></div>
-      <div class="side-r">
-        <div class="card">
-          {% if is_admin %}
-          <div class="card-actions">
-            <a href="/edit/{{ entry.id }}" class="edit-btn" title="编辑">✎</a>
-            <button class="del-btn" data-id="{{ entry.id }}" title="删除">×</button>
-          </div>
-          {% endif %}
-          <span class="date">{{ entry.entry_date }}{% if entry.source == 'nas' %} <span title="NAS 自动导入">📥</span>{% endif %}</span>
-          <h3>{{ entry.title }}</h3>
-          <p>{{ entry.content | nl2br }}</p>
-        </div>
-      </div>
-    </div>
-    {% endif %}
-  {% endfor %}
+  {% set start_index = 0 %}
+  {% include '_timeline_items.html' %}
 {% else %}
   <div class="empty">
     <h2>还没有日记</h2>
     <p>{% if is_admin %}去 <a href="/admin">写日记</a> 记录第一篇{% else %}暂无内容{% endif %}</p>
   </div>
 {% endif %}
-{% if total_pages > 1 %}
-<div class="pagination">
-  {% if page > 1 %}<a href="/?page={{ page - 1 }}&per_page={{ per_page }}">← 较新</a>{% else %}<span class="pg-disabled">← 较新</span>{% endif %}
-  <span>第 {{ page }} / {{ total_pages }} 页 · 共 {{ total_entries }} 篇</span>
-  {% if page < total_pages %}<a href="/?page={{ page + 1 }}&per_page={{ per_page }}">较旧 →</a>{% else %}<span class="pg-disabled">较旧 →</span>{% endif %}
-</div>
-{% endif %}
+<div class="tl-loading" id="tlLoading" style="display:none">加载中…</div>
 </div>
 <div id="lightbox" class="lightbox">
   <button class="lb-close" id="lbClose" aria-label="关闭">×</button>
@@ -300,6 +208,57 @@ document.addEventListener('click', e => {
   const b = e.target.closest('.del-btn');
   if (b) delEntry(b.dataset.id);
 });
+
+// ---- infinite scroll (no pagination) ----
+const tl = document.getElementById('timeline');
+const tlLoading = document.getElementById('tlLoading');
+let tlOffset = parseInt(tl.dataset.offset, 10) || 0;
+const tlTotal = parseInt(tl.dataset.total, 10) || 0;
+const tlLimit = parseInt(tl.dataset.limit, 10) || 50;
+let tlBusy = false;
+
+function appendMore(){
+  if(tlBusy || tlOffset >= tlTotal) return;
+  tlBusy = true;
+  tlLoading.style.display = 'block';
+  tlLoading.classList.remove('end');
+  tlLoading.textContent = '加载中…';
+  fetch('/api/timeline?offset=' + tlOffset + '&limit=' + tlLimit)
+    .then(r => { if(!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+    .then(html => {
+      tlOffset += tlLimit;
+      if(html.trim()){
+        tlLoading.insertAdjacentHTML('beforebegin', html);
+      }
+      tlBusy = false;
+      if(tlOffset >= tlTotal){
+        tlLoading.textContent = '— 到底啦 —';
+        tlLoading.classList.add('end');
+        tlLoading.style.display = 'block';
+      } else {
+        tlLoading.style.display = 'none';
+      }
+    })
+    .catch(() => {
+      tlBusy = false;
+      tlLoading.textContent = '加载失败，继续下滑重试';
+      tlLoading.classList.remove('end');
+    });
+}
+
+if('IntersectionObserver' in window){
+  const io = new IntersectionObserver(entries => {
+    if(entries[0].isIntersecting) appendMore();
+  }, {rootMargin: '600px 0px'});
+  io.observe(tlLoading);
+} else {
+  // Fallback for older browsers: load on scroll near bottom.
+  window.addEventListener('scroll', () => {
+    if(window.innerHeight + window.scrollY >= document.body.offsetHeight - 800){
+      appendMore();
+    }
+  }, {passive: true});
+}
 </script>
 </body>
 </html>

@@ -764,6 +764,11 @@ def run_round(db, engine, full=False, now=None):
         return stats
     state = get_state(db)
     load_settings(db)
+    # AI 情景总结与扫描解耦：每轮开头先补跑一次，保证「积压延后 / 缺基准照」等
+    # 早期返回路径也不会漏掉，pending 条目不会长期停留在模板文案（docs §13）。
+    # 幂等：只处理 content LIKE '自动导入%' 且 content_auto=0 的 pending 条目。
+    if SUMMARY_ENABLED:
+        summarize_pending(db)
     engine.threshold = FACE_THRESHOLD
     if not engine.mock:
         process_ref_queue(db, engine)
@@ -866,6 +871,7 @@ def run_round(db, engine, full=False, now=None):
                     stats['new_entries'].append(eid)
         except Exception:
             log.exception('import_day failed: %s', date)
+    # 本轮新导入的条目在轮次末尾即时总结，避免等到下一轮（开头那次已处理存量）。
     if SUMMARY_ENABLED:
         summarize_pending(db)
     purge_trashed(db, now=now)
