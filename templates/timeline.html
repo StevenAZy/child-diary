@@ -118,7 +118,7 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
     <p>{% if is_admin %}去 <a href="/admin">写日记</a> 记录第一篇{% else %}暂无内容{% endif %}</p>
   </div>
 {% endif %}
-<div class="tl-loading" id="tlLoading" style="display:none">加载中…</div>
+<div class="tl-loading" id="tlLoading"></div>
 </div>
 <div id="lightbox" class="lightbox">
   <button class="lb-close" id="lbClose" aria-label="关闭">×</button>
@@ -220,7 +220,6 @@ let tlBusy = false;
 function appendMore(){
   if(tlBusy || tlOffset >= tlTotal) return;
   tlBusy = true;
-  tlLoading.style.display = 'block';
   tlLoading.classList.remove('end');
   tlLoading.textContent = '加载中…';
   fetch('/api/timeline?offset=' + tlOffset + '&limit=' + tlLimit)
@@ -234,9 +233,8 @@ function appendMore(){
       if(tlOffset >= tlTotal){
         tlLoading.textContent = '— 到底啦 —';
         tlLoading.classList.add('end');
-        tlLoading.style.display = 'block';
       } else {
-        tlLoading.style.display = 'none';
+        tlLoading.textContent = '';
       }
     })
     .catch(() => {
@@ -244,6 +242,11 @@ function appendMore(){
       tlLoading.textContent = '加载失败，继续下滑重试';
       tlLoading.classList.remove('end');
     });
+}
+
+if(tlOffset >= tlTotal){
+  tlLoading.textContent = '— 到底啦 —';
+  tlLoading.classList.add('end');
 }
 
 if('IntersectionObserver' in window){
