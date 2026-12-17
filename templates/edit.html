@@ -120,8 +120,9 @@ document.getElementById('summarizeBtn').addEventListener('click', async () => {
     });
     const j = await r.json();
     if (!r.ok || j.error) throw new Error(j.error || '生成失败');
+    document.getElementById('title').value = j.title;
     document.getElementById('content').value = j.content;
-    show('总结已生成，请检查后保存', 'ok');
+    show('标题与总结已生成，请检查后保存', 'ok');
   } catch (e) { show(e.message, 'err'); }
   btn.disabled = false; btn.textContent = '✨ AI 生成总结';
 });

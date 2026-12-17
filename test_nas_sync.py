@@ -435,13 +435,14 @@ class TestSummary(NasTestBase):
 
     def test_generate_summary_request_and_parse(self):
         img = make_image(os.path.join(self.tmp, 'x.jpg'), 'sharp')
-        resp = {'choices': [{'message': {'content': '  "公园撒欢的一天 🔋"  '}}]}
+        resp = {'choices': [{'message': {'content': '公园撒欢的一天\n戴小花围兜笑得眼睛全没啦 😂'}}]}
         m = mock.MagicMock()
         m.read.return_value = json.dumps(resp).encode()
         m.__enter__.return_value = m
         with mock.patch.object(nas_summary.urllib.request, 'urlopen', return_value=m) as up:
-            text = nas_summary.generate_summary([img], '2026-08-01')
-        self.assertEqual(text, '公园撒欢的一天 🔋')
+            title, content = nas_summary.generate_summary([img], '2026-08-01')
+        self.assertEqual(title, '公园撒欢的一天')
+        self.assertEqual(content, '戴小花围兜笑得眼睛全没啦 😂')
         req = up.call_args[0][0]
         self.assertEqual(req.full_url, 'https://aigw.telecomjs.com/v1/chat/completions')
         payload = json.loads(req.data)
@@ -451,6 +452,16 @@ class TestSummary(NasTestBase):
         self.assertIn('2026-08-01', content[0]['text'])
         self.assertEqual(content[1]['type'], 'image_url')
         self.assertTrue(content[1]['image_url']['url'].startswith('data:image/jpeg;base64,'))
+
+    def test_parse_title_content_single_line(self):
+        t, c = nas_summary._parse_title_content('只有一行内容')
+        self.assertEqual(c, '只有一行内容')
+        self.assertTrue(t)
+
+    def test_parse_title_content_with_prefix(self):
+        t, c = nas_summary._parse_title_content('标题：公园一天\n正文：追泡泡好开心 😂')
+        self.assertEqual(t, '公园一天')
+        self.assertEqual(c, '追泡泡好开心 😂')
 
     def test_generate_summary_network_error_returns_none(self):
         img = make_image(os.path.join(self.tmp, 'y.jpg'), 'sharp')
@@ -463,12 +474,14 @@ class TestSummary(NasTestBase):
 
     def test_summarize_pending_updates_template_entries(self):
         eid = self._pending_with_media()
-        with mock.patch.object(ns, 'generate_summary', return_value='公园撒欢的一天 🔋'):
+        with mock.patch.object(ns, 'generate_summary',
+                               return_value=('公园撒欢的一天', '戴小花围兜笑得眼睛全没啦 😂')):
             n = ns.summarize_pending(self.db)
         self.assertEqual(n, 1)
-        row = self.db.execute('SELECT content, content_auto FROM entries WHERE id=?',
+        row = self.db.execute('SELECT title, content, content_auto FROM entries WHERE id=?',
                               (eid,)).fetchone()
-        self.assertEqual(row['content'], '公园撒欢的一天 🔋')
+        self.assertEqual(row['title'], '公园撒欢的一天')
+        self.assertEqual(row['content'], '戴小花围兜笑得眼睛全没啦 😂')
         self.assertEqual(row['content_auto'], 1)
 
     def test_summarize_pending_skips_manual_content(self):
@@ -482,10 +495,10 @@ class TestSummary(NasTestBase):
 
     def test_summarize_pending_idempotent(self):
         self._pending_with_media()
-        with mock.patch.object(ns, 'generate_summary', return_value='已生成 ✨'):
+        with mock.patch.object(ns, 'generate_summary', return_value=('标题', '已生成 ✨')):
             self.assertEqual(ns.summarize_pending(self.db), 1)
         # 第二次：content_auto=1，不再重复生成
-        with mock.patch.object(ns, 'generate_summary', return_value='重复') as g:
+        with mock.patch.object(ns, 'generate_summary', return_value=('重复', '重复')) as g:
             self.assertEqual(ns.summarize_pending(self.db), 0)
             g.assert_not_called()
 
@@ -504,12 +517,15 @@ class TestSummary(NasTestBase):
         client.get('/admin/review')
         with client.session_transaction() as s:
             csrf = s.get('csrf_token')
-        with mock.patch.object(appmod, 'generate_summary', return_value='新的总结 ✨'):
+        with mock.patch.object(appmod, 'generate_summary',
+                               return_value=('新标题', '新的总结 ✨')):
             r = client.post(f'/api/review/{eid}/summarize', headers={'X-CSRF-Token': csrf})
         self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()['title'], '新标题')
         self.assertEqual(r.get_json()['content'], '新的总结 ✨')
-        row = self.db.execute('SELECT content, content_auto FROM entries WHERE id=?',
+        row = self.db.execute('SELECT title, content, content_auto FROM entries WHERE id=?',
                               (eid,)).fetchone()
+        self.assertEqual(row['title'], '新标题')
         self.assertEqual(row['content'], '新的总结 ✨')
         self.assertEqual(row['content_auto'], 1)
 

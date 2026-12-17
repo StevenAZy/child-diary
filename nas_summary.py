@@ -34,10 +34,11 @@ LOCAL_MODEL = os.environ.get('NAS_SUMMARY_LOCAL_MODEL', 'qwen2.5vl:7b')
 
 SUMMARY_PROMPT = os.environ.get(
     'NAS_SUMMARY_PROMPT',
-    '你是孩子的家长，正在记录孩子的成长日记。请根据这些照片（可能来自同一天的不同时刻），'
-    '用温暖幽默的中文写一句情景总结。要求：少于 30 字、可带表情符号、'
-    '只描述照片里可见的内容、不要虚构没看到的细节、语气像家长记录孩子成长。'
-    '直接输出总结文字本身，不要加引号，不要解释。',
+    '你是孩子的家长，正在记录孩子的成长日记。请根据这些照片（可能来自同一天的不同时刻）为这一天写日记。'
+    '严格按两行输出，不要其他任何文字：\n'
+    '第一行：标题（5~12 字，概括当天情景，不加引号）\n'
+    '第二行：正文（少于 30 字，温暖幽默、可带表情符号、只描述照片里可见的内容、不虚构没看到的细节）\n'
+    '直接输出这两行，不要加序号、引号或解释。',
 )
 
 # ---- GPS 地点线 (docs §13.1/13.2) ----
@@ -79,11 +80,11 @@ def _pick_spread(paths, k):
 
 def generate_summary(image_paths, date, place='', backend=None,
                      api_base=None, api_key=None, model=None, timeout=None):
-    """生成一天照片的情景总结。成功返回 str，失败返回 None（调用方回落）。
+    """生成一天照片的标题+正文总结。成功返回 (title, content)，失败返回 None。
 
     image_paths: 该天照片的本地路径列表（按拍摄时间排序为佳）。
     date: 'YYYY-MM-DD'，仅作提示词上下文。
-    place: 可选地名（M2 地点线，当前核心版通常为空串）。
+    place: 可选地名（M2 地点线）。
     """
     image_paths = [p for p in image_paths if p and os.path.exists(p)]
     if not image_paths:
@@ -109,7 +110,7 @@ def generate_summary(image_paths, date, place='', backend=None,
     payload = json.dumps({
         'model': mdl,
         'messages': [{'role': 'user', 'content': parts}],
-        'max_tokens': 120,
+        'max_tokens': 150,
         'temperature': 0.7,
     }).encode()
     url = base.rstrip('/') + '/chat/completions'
@@ -127,9 +128,39 @@ def generate_summary(image_paths, date, place='', backend=None,
         text = data['choices'][0]['message']['content'].strip()
     except (KeyError, IndexError, TypeError):
         return None
-    # 去掉可能被包上的引号/解释，收敛为单行短句
-    text = text.strip().strip('"\'“”‘’').split('\n')[0].strip()
-    return text or None
+    title, content = _parse_title_content(text)
+    if not content:
+        return None
+    return title, content
+
+
+def _parse_title_content(text):
+    """解析模型两行输出。返回 (title, content)；容错单行输出。"""
+    text = (text or '').strip().strip('"\'“”‘’')
+    lines = [ln.strip().strip('"\'“”‘’') for ln in text.split('\n') if ln.strip()]
+    if not lines:
+        return '', ''
+
+    def _strip_tag(s):
+        s = s.strip()
+        low = s.lower()
+        for tag in ('标题', '正文', '内容', 'title', 'content'):
+            for sep in ('：', ':'):
+                if low.startswith(tag + sep):
+                    return s[len(tag) + 1:].strip()
+        return s
+
+    title = _strip_tag(lines[0])
+    if len(lines) >= 2:
+        content = ' '.join(_strip_tag(ln) for ln in lines[1:]).strip()
+    else:
+        content = title
+        title = title[:12]
+    if not title:
+        title = (content or '日记')[:12]
+    if not content:
+        content = title
+    return title.strip(), content.strip()
 
 
 def _build_prompt(date, place=''):

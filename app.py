@@ -1484,14 +1484,15 @@ def review_summarize(eid):
                        (eid,)).fetchall()
     paths = [os.path.join(app.config['UPLOAD_FOLDER'], m['filepath']) for m in media]
     place = resolve_place(db, paths)
-    summary = generate_summary(paths, e['entry_date'], place=place)
-    if not summary:
+    result = generate_summary(paths, e['entry_date'], place=place)
+    if not result:
         return jsonify({'error': '总结生成失败，请检查网关配置或稍后重试'}), 502
-    db.execute('UPDATE entries SET content=?, content_auto=1 WHERE id=?',
-               (summary, eid))
+    title, content = result
+    db.execute('UPDATE entries SET title=?, content=?, content_auto=1 WHERE id=?',
+               (title, content, eid))
     db.commit()
     app.logger.info(f'Review summarize: entry {eid}')
-    return jsonify({'success': True, 'content': summary})
+    return jsonify({'success': True, 'title': title, 'content': content})
 
 @app.route('/api/review/approve-batch', methods=['POST'])
 def review_approve_batch():

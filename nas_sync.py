@@ -662,16 +662,17 @@ def summarize_pending(db, updir=None):
                 (e['id'],)).fetchall()
             paths = [os.path.join(updir, m['filepath']) for m in media]
             place = resolve_place(db, paths)
-            summary = generate_summary(paths, e['entry_date'], place=place)
-            if not summary:
+            result = generate_summary(paths, e['entry_date'], place=place)
+            if not result:
                 log.info('summary skipped (no result): entry %s', e['id'])
                 continue
-            db.execute('UPDATE entries SET content=?, content_auto=1 WHERE id=?',
-                       (summary, e['id']))
+            title, summary = result
+            db.execute('UPDATE entries SET title=?, content=?, content_auto=1 WHERE id=?',
+                       (title, summary, e['id']))
             db.commit()
             n += 1
-            log.info('summary generated: entry %s (%s) -> %s',
-                     e['id'], e['entry_date'], summary)
+            log.info('summary generated: entry %s (%s) -> %s | %s',
+                     e['id'], e['entry_date'], title, summary)
         except Exception:
             log.exception('summary failed: entry %s', e['id'])
     return n
