@@ -96,14 +96,16 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
 </style>
 </head>
 <body>
+{% if is_admin or not logged_in %}
 <div class="nav">
   {% if is_admin %}<a href="/admin">写日记</a><span style="color:#ddd;margin:0 4px">·</span><a href="/admin/review">📥 审核{% if pending_count %} <span style="background:#e8776f;color:#fff;border-radius:10px;padding:0 6px;font-size:0.85em">{{ pending_count }}</span>{% endif %}</a><span style="color:#ddd;margin:0 4px">·</span><a href="/admin/nas">📡 NAS</a><span style="color:#ddd;margin:0 4px">·</span>{% endif %}
-  {% if logged_in %}
+  {% if is_admin %}
     <form method="post" action="/logout" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" style="background:none;border:none;padding:0;font:inherit;color:inherit;cursor:pointer;text-decoration:underline">退出</button></form>
-  {% else %}
+  {% elif not logged_in %}
     <a href="/login">登录</a>
   {% endif %}
 </div>
+{% endif %}
 <div class="header">
   <h1>小宝的成长日记</h1>
   <p>记录每一个珍贵的瞬间</p>

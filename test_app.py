@@ -909,7 +909,8 @@ class TestViewerRole(BaseTestCase):
         page = self.app.get('/').data.decode()
         self.assertNotIn('写日记', page)      # no admin nav
         self.assertNotIn('<div class="card-actions">', page)  # no edit/delete buttons
-        self.assertIn('退出', page)
+        self.assertNotIn('退出', page)       # viewer nav hidden entirely
+        self.assertNotIn('class="nav"', page)
 
     def test_viewer_cannot_admin(self):
         self.login('viewer-password')
