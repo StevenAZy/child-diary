@@ -102,12 +102,29 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
       <div class="preview" id="preview"></div>
       <div id="progressWrap" class="progress"><div id="progressBar" class="bar"></div></div>
     </div>
+    <button class="btn" id="summarizeBtn" type="button" style="margin-bottom:8px;background:#fff4e5;color:#c98a3d">✨ AI 生成总结</button>
     <button class="btn" id="saveBtn">保存修改</button>
   </div>
 </div>
 <script src="/static/upload.js" nonce="{{ csp_nonce() }}">
 // CSP-safe event wiring (no inline onclick)
 document.getElementById('saveBtn').addEventListener('click', save);
+document.getElementById('summarizeBtn').addEventListener('click', async () => {
+  const btn = document.getElementById('summarizeBtn');
+  if (!confirm('用 AI 根据当前照片生成总结？将覆盖内容框。')) return;
+  btn.disabled = true; btn.textContent = '生成中...';
+  try {
+    const r = await fetch('/api/review/' + eid + '/summarize', {
+      method: 'POST',
+      headers: {'X-CSRF-Token': document.getElementById('csrfToken').value},
+    });
+    const j = await r.json();
+    if (!r.ok || j.error) throw new Error(j.error || '生成失败');
+    document.getElementById('content').value = j.content;
+    show('总结已生成，请检查后保存', 'ok');
+  } catch (e) { show(e.message, 'err'); }
+  btn.disabled = false; btn.textContent = '✨ AI 生成总结';
+});
 document.addEventListener('click', e => {
   const b = e.target.closest('button.del');
   if (b) delMedia(b.dataset.mid);
@@ -142,6 +159,7 @@ async function delMedia(mid){
 async function save(){
   if(queue.processing){show('请等待文件处理完成','err');return;}
   const btn=document.getElementById('saveBtn');btn.disabled=true;btn.textContent='保存中...';
+  let dupWarn='';
   const r1=await fetch('/api/entries/'+eid,{method:'PUT',headers:{'Content-Type':'application/json','X-CSRF-Token':document.getElementById('csrfToken').value},
     body:JSON.stringify({csrf_token:document.getElementById('csrfToken').value,title:document.getElementById('title').value,content:document.getElementById('content').value,entry_date:document.getElementById('entryDate').value})});
   if(r1.status===401||r1.status===403){
@@ -167,9 +185,13 @@ async function save(){
         return;
       }
       if(xhr.status!==200)throw new Error('上传失败');
+      try {
+        const dj = JSON.parse(xhr.responseText);
+        if(dj.duplicates && dj.duplicates.length) dupWarn = ' ⚠️ 疑似与已有照片重复：' + dj.duplicates.map(d => '#' + d.entry_id).join('、');
+      } catch (e) {}
     }catch(err){show(err.message,'err');btn.disabled=false;btn.textContent='保存修改';pw.style.display='none';return;}
   }
-  show('保存成功！','ok');queue.files=[];queue.render();
+  show('保存成功！' + dupWarn,'ok');queue.files=[];queue.render();
   btn.disabled=false;btn.textContent='保存修改';pw.style.display='none';
   setTimeout(()=>location.href='/',800);
 }

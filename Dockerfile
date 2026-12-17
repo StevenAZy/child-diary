@@ -15,7 +15,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py backup.py ./
+COPY app.py backup.py nas_summary.py ./
 COPY templates/ templates/
 COPY static/ static/
 

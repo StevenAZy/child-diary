@@ -9,8 +9,10 @@ import sys
 import json
 import random
 import shutil
+import subprocess
 import tempfile
 import unittest
+import urllib.error
 from datetime import datetime, timedelta
 from unittest import mock
 
@@ -25,7 +27,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from PIL import Image, ImageDraw, ImageFilter
 from app import app, init_db, connect_db, extract_image_date
+import app as appmod
 import nas_sync as ns
+import nas_summary
 
 
 def make_image(path, kind='sharp', size=(300, 300), color=(200, 120, 90),
@@ -408,6 +412,284 @@ class TestMountHealth(NasTestBase):
     def test_missing_dir_rejected(self):
         ok, _ = ns.mount_ok(os.path.join(self.tmp, 'nope'))
         self.assertFalse(ok)
+
+
+class TestSummary(NasTestBase):
+    def _pending_with_media(self, date='2026-08-01'):
+        exif = f'{date.replace("-", ":")} 10:00:00'
+        eid, _ = ns.import_day(self.db, date, [self.cand('s.jpg', exif_date=exif)])
+        return eid
+
+    def _gps_image(self, name):
+        """写一张带 GPS (31°13'50"N 121°28'10"E ≈ 上海) 的合成图。"""
+        path = os.path.join(self.tmp, name)
+        img = Image.new('RGB', (80, 80), (200, 120, 90))
+        exif = Image.Exif()
+        gps = exif.get_ifd(0x8825)
+        gps[1] = 'N'
+        gps[2] = (31.0, 13.0, 50.0)
+        gps[3] = 'E'
+        gps[4] = (121.0, 28.0, 10.0)
+        img.save(path, 'JPEG', exif=exif)
+        return path
+
+    def test_generate_summary_request_and_parse(self):
+        img = make_image(os.path.join(self.tmp, 'x.jpg'), 'sharp')
+        resp = {'choices': [{'message': {'content': '  "公园撒欢的一天 🔋"  '}}]}
+        m = mock.MagicMock()
+        m.read.return_value = json.dumps(resp).encode()
+        m.__enter__.return_value = m
+        with mock.patch.object(nas_summary.urllib.request, 'urlopen', return_value=m) as up:
+            text = nas_summary.generate_summary([img], '2026-08-01')
+        self.assertEqual(text, '公园撒欢的一天 🔋')
+        req = up.call_args[0][0]
+        self.assertEqual(req.full_url, 'https://aigw.telecomjs.com/v1/chat/completions')
+        payload = json.loads(req.data)
+        self.assertEqual(payload['model'], 'qwen3.8-omni-flash')
+        content = payload['messages'][0]['content']
+        self.assertEqual(content[0]['type'], 'text')
+        self.assertIn('2026-08-01', content[0]['text'])
+        self.assertEqual(content[1]['type'], 'image_url')
+        self.assertTrue(content[1]['image_url']['url'].startswith('data:image/jpeg;base64,'))
+
+    def test_generate_summary_network_error_returns_none(self):
+        img = make_image(os.path.join(self.tmp, 'y.jpg'), 'sharp')
+        with mock.patch.object(nas_summary.urllib.request, 'urlopen',
+                               side_effect=urllib.error.URLError('boom')):
+            self.assertIsNone(nas_summary.generate_summary([img], '2026-08-01'))
+
+    def test_generate_summary_empty_images_returns_none(self):
+        self.assertIsNone(nas_summary.generate_summary([], '2026-08-01'))
+
+    def test_summarize_pending_updates_template_entries(self):
+        eid = self._pending_with_media()
+        with mock.patch.object(ns, 'generate_summary', return_value='公园撒欢的一天 🔋'):
+            n = ns.summarize_pending(self.db)
+        self.assertEqual(n, 1)
+        row = self.db.execute('SELECT content, content_auto FROM entries WHERE id=?',
+                              (eid,)).fetchone()
+        self.assertEqual(row['content'], '公园撒欢的一天 🔋')
+        self.assertEqual(row['content_auto'], 1)
+
+    def test_summarize_pending_skips_manual_content(self):
+        eid = self._pending_with_media()
+        self.db.execute("UPDATE entries SET content='手动写的', content_auto=0 WHERE id=?", (eid,))
+        self.db.commit()
+        with mock.patch.object(ns, 'generate_summary', return_value='X') as g:
+            n = ns.summarize_pending(self.db)
+            g.assert_not_called()
+        self.assertEqual(n, 0)
+
+    def test_summarize_pending_idempotent(self):
+        self._pending_with_media()
+        with mock.patch.object(ns, 'generate_summary', return_value='已生成 ✨'):
+            self.assertEqual(ns.summarize_pending(self.db), 1)
+        # 第二次：content_auto=1，不再重复生成
+        with mock.patch.object(ns, 'generate_summary', return_value='重复') as g:
+            self.assertEqual(ns.summarize_pending(self.db), 0)
+            g.assert_not_called()
+
+    def test_review_summarize_endpoint(self):
+        eid = self._pending_with_media()
+        client = app.test_client()
+        ctx = app.app_context()
+        ctx.push()
+        self.addCleanup(ctx.pop)
+        # 登录（login 成功后 session.clear()，csrf_token 需在下一页面重新生成）
+        r = client.get('/login')
+        import re
+        m = re.search(rb'name="csrf_token" value="([^"]+)"', r.data)
+        client.post('/login', data={'password': 'test-password',
+                                    'csrf_token': m.group(1).decode()})
+        client.get('/admin/review')
+        with client.session_transaction() as s:
+            csrf = s.get('csrf_token')
+        with mock.patch.object(appmod, 'generate_summary', return_value='新的总结 ✨'):
+            r = client.post(f'/api/review/{eid}/summarize', headers={'X-CSRF-Token': csrf})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()['content'], '新的总结 ✨')
+        row = self.db.execute('SELECT content, content_auto FROM entries WHERE id=?',
+                              (eid,)).fetchone()
+        self.assertEqual(row['content'], '新的总结 ✨')
+        self.assertEqual(row['content_auto'], 1)
+
+    def test_review_summarize_requires_csrf(self):
+        eid = self._pending_with_media()
+        client = app.test_client()
+        ctx = app.app_context()
+        ctx.push()
+        self.addCleanup(ctx.pop)
+        r = client.get('/login')
+        import re
+        m = re.search(rb'name="csrf_token" value="([^"]+)"', r.data)
+        client.post('/login', data={'password': 'test-password',
+                                    'csrf_token': m.group(1).decode()})
+        client.get('/admin/review')
+        with mock.patch.object(appmod, 'generate_summary') as g:
+            r = client.post(f'/api/review/{eid}/summarize')
+            g.assert_not_called()
+        self.assertEqual(r.status_code, 403)
+
+    def test_extract_gps(self):
+        p = self._gps_image('gps.jpg')
+        lat, lon = nas_summary.extract_gps(p)
+        self.assertAlmostEqual(lat, 31.2305, places=3)
+        self.assertAlmostEqual(lon, 121.4694, places=3)
+
+    def test_extract_gps_none(self):
+        p = make_image(os.path.join(self.tmp, 'nogps.jpg'), 'sharp')
+        self.assertIsNone(nas_summary.extract_gps(p))
+
+    def test_grid_key(self):
+        self.assertEqual(nas_summary.grid_key(31.23044, 121.47371), '31.230,121.474')
+
+    def test_reverse_geocode(self):
+        resp = {'address': {'city': '上海市', 'district': '黄浦区'}, 'display_name': 'x'}
+        m = mock.MagicMock()
+        m.read.return_value = json.dumps(resp).encode()
+        m.__enter__.return_value = m
+        with mock.patch.object(nas_summary.urllib.request, 'urlopen', return_value=m) as up:
+            self.assertEqual(nas_summary.reverse_geocode(31.2304, 121.4737), '上海市')
+        req = up.call_args[0][0]
+        self.assertIn('nominatim.openstreetmap.org', req.full_url)
+        self.assertIn('31.230400', req.full_url)
+
+    def test_reverse_geocode_error_returns_none(self):
+        with mock.patch.object(nas_summary.urllib.request, 'urlopen',
+                               side_effect=urllib.error.URLError('x')):
+            self.assertIsNone(nas_summary.reverse_geocode(31.2, 121.4))
+
+    def test_resolve_place_and_cache(self):
+        p1 = self._gps_image('g1.jpg')
+        p2 = self._gps_image('g2.jpg')
+        p3 = make_image(os.path.join(self.tmp, 'nogps.jpg'), 'sharp')
+        with mock.patch.object(appmod, 'reverse_geocode', return_value='上海市') as rg:
+            self.assertEqual(appmod.resolve_place(self.db, [p1, p2, p3]), '上海市')
+            self.assertEqual(rg.call_count, 1)  # 同一网格只查一次
+        # 第二次命中缓存，不再调用 reverse_geocode
+        with mock.patch.object(appmod, 'reverse_geocode') as rg2:
+            self.assertEqual(appmod.resolve_place(self.db, [p1, p2, p3]), '上海市')
+            rg2.assert_not_called()
+
+    def test_resolve_place_no_gps(self):
+        p = make_image(os.path.join(self.tmp, 'nogps.jpg'), 'sharp')
+        with mock.patch.object(appmod, 'reverse_geocode') as rg:
+            self.assertEqual(appmod.resolve_place(self.db, [p]), '')
+            rg.assert_not_called()
+
+
+class TestVideoImport(NasTestBase):
+    def _make_video(self, name, duration=2):
+        if not shutil.which('ffmpeg'):
+            self.skipTest('ffmpeg 不可用')
+        path = os.path.join(self.tmp, name)
+        r = subprocess.run(
+            ['ffmpeg', '-v', 'error', '-f', 'lavfi',
+             '-i', f'color=c=red:s=320x240:d={duration}',
+             '-pix_fmt', 'yuv420p', '-y', path],
+            capture_output=True, timeout=60)
+        if r.returncode != 0:
+            self.skipTest('ffmpeg 生成视频失败')
+        return path
+
+    def test_extract_video_frame(self):
+        v = self._make_video('t.mp4')
+        frame = ns.extract_video_frame(v)
+        try:
+            self.assertTrue(frame and os.path.exists(frame))
+            self.assertEqual(Image.open(frame).size, (320, 240))
+        finally:
+            if frame and os.path.exists(frame):
+                os.remove(frame)
+
+    def test_import_day_video(self):
+        v = self._make_video('v.mp4')
+        frame = ns.extract_video_frame(v)
+        try:
+            cand = {'path': v, 'hash': ns.sha256_file(v), 'similarity': 0.9,
+                    'kind': 'video', 'probe': frame}
+            eid, n = ns.import_day(self.db, '2026-08-01', [cand])
+            self.assertEqual(n, 1)
+            m = self.db.execute(
+                'SELECT media_type, status, source_hash FROM media WHERE entry_id=?',
+                (eid,)).fetchone()
+            self.assertEqual(m['media_type'], 'video')
+            self.assertEqual(m['status'], 'ready')
+            self.assertEqual(m['source_hash'], cand['hash'])
+        finally:
+            if frame and os.path.exists(frame):
+                os.remove(frame)
+
+
+class TestM3Admin(NasTestBase):
+    def _login_client(self):
+        client = app.test_client()
+        ctx = app.app_context()
+        ctx.push()
+        self.addCleanup(ctx.pop)
+        r = client.get('/login')
+        import re
+        m = re.search(rb'name="csrf_token" value="([^"]+)"', r.data)
+        client.post('/login', data={'password': 'test-password',
+                                    'csrf_token': m.group(1).decode()})
+        client.get('/admin/nas')
+        with client.session_transaction() as s:
+            csrf = s.get('csrf_token')
+        return client, csrf
+
+    def test_load_settings(self):
+        self.db.execute("INSERT INTO nas_settings (key,value) VALUES ('MAX_PHOTOS','5')")
+        self.db.commit()
+        ns.load_settings(self.db)
+        self.assertEqual(ns.MAX_PHOTOS, 5)
+        self.addCleanup(lambda: setattr(ns, 'MAX_PHOTOS', 9))
+
+    def test_process_ref_queue(self):
+        class FakeEngine:
+            def __init__(self):
+                self.added = []
+            def add_ref(self, db, path):
+                self.added.append(path)
+        p = make_image(os.path.join(self.tmp, 'ref.jpg'), 'sharp')
+        self.db.execute('INSERT INTO nas_ref_queue (path, label) VALUES (?,?)', (p, 'ref'))
+        self.db.commit()
+        eng = FakeEngine()
+        self.assertEqual(ns.process_ref_queue(self.db, eng), 1)
+        self.assertEqual(eng.added, [p])
+        row = self.db.execute('SELECT status FROM nas_ref_queue WHERE id=1').fetchone()
+        self.assertEqual(row['status'], 'done')
+
+    def test_nas_admin_page_and_apis(self):
+        client, csrf = self._login_client()
+        r = client.get('/admin/nas')
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('NAS 同步管理'.encode(), r.data)
+        h = {'X-CSRF-Token': csrf}
+        # 手动触发
+        self.assertEqual(client.post('/api/nas/trigger', headers=h).status_code, 200)
+        row = self.db.execute('SELECT manual_trigger FROM nas_sync_state WHERE id=1').fetchone()
+        self.assertEqual(row['manual_trigger'], 1)
+        # 设置
+        self.assertEqual(client.post('/api/nas/settings', headers=h,
+                                    json={'MAX_PHOTOS': '7'}).status_code, 200)
+        row = self.db.execute("SELECT value FROM nas_settings WHERE key='MAX_PHOTOS'").fetchone()
+        self.assertEqual(row['value'], '7')
+        # 清空缓存
+        self.assertEqual(client.post('/api/nas/reset-cache', headers=h).status_code, 200)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM nas_face_cache').fetchone()[0], 0)
+
+    def test_find_similar_media(self):
+        p = make_image(os.path.join(self.tmp, 'a.jpg'), 'sharp')
+        ph = appmod.dhash_image(p)
+        self.db.execute("INSERT INTO entries (title,content,entry_date) VALUES ('x','y','2026-08-01')")
+        self.db.commit()
+        eid = self.db.execute('SELECT max(id) FROM entries').fetchone()[0]
+        self.db.execute("INSERT INTO media (entry_id,filename,filepath,media_type,phash) VALUES (?,?,?,?,?)",
+                        (eid, 'a.jpg', 'x/a.jpg', 'image', appmod.phash_hex(ph)))
+        self.db.commit()
+        sim = appmod.find_similar_media(self.db, ph)
+        self.assertEqual(len(sim), 1)
+        self.assertEqual(sim[0][0], eid)
 
 
 if __name__ == '__main__':

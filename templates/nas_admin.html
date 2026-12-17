@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<link rel=icon href=/static/favicon.svg type=image/svg+xml>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>NAS 同步管理</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;background:#faf8f5;color:#333;line-height:1.6;-webkit-tap-highlight-color:transparent}
+.container{max-width:640px;margin:0 auto;padding:40px 20px}
+.header{text-align:center;margin-bottom:24px}
+.header h1{font-size:1.7em;color:#e8776f;margin-bottom:8px}
+.header a{color:#999;font-size:0.85em;text-decoration:none;padding:4px 8px}
+.header a:hover{color:#e8776f}
+.tabs{display:flex;gap:6px;margin-bottom:18px;flex-wrap:wrap}
+.tab{flex:1;min-width:90px;padding:9px 6px;border:none;border-radius:10px;background:#fff;color:#999;font-size:0.9em;font-weight:600;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,0.04)}
+.tab.active{background:#e8776f;color:#fff}
+.card{background:#fff;border-radius:16px;padding:20px;box-shadow:0 2px 16px rgba(0,0,0,0.04);margin-bottom:16px}
+.card h2{font-size:1em;color:#333;margin-bottom:12px}
+.kv{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #f5f0ee;font-size:0.9em}
+.kv:last-child{border-bottom:none}
+.kv .k{color:#999}
+.kv .v{color:#333;font-weight:600;text-align:right;word-break:break-all}
+.st{display:inline-block;padding:2px 10px;border-radius:10px;font-size:0.8em;font-weight:600}
+.st-idle{background:#e8f5e9;color:#2e7d32}
+.st-scanning{background:#fff3e0;color:#e65100}
+.st-importing{background:#fff3e0;color:#e65100}
+.st-error{background:#fce4ec;color:#c62828}
+.btn{padding:9px 16px;border:none;border-radius:10px;font-size:0.9em;font-weight:600;cursor:pointer}
+.btn-ok{background:#e8776f;color:#fff}
+.btn-ok:hover{background:#d4665e}
+.btn-no{background:#f5f0ee;color:#999}
+.btn-no:hover{background:#ece4e1;color:#c62828}
+.form-group{margin-bottom:14px}
+.form-group label{display:block;font-weight:600;margin-bottom:6px;font-size:0.85em;color:#555}
+.form-group input{width:100%;padding:10px 12px;border:1.5px solid #e5e5e5;border-radius:10px;font-size:15px;font-family:inherit}
+.form-group input:focus{outline:none;border-color:#e8776f}
+.ref-item{display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid #f5f0ee}
+.ref-item:last-child{border-bottom:none}
+.ref-item .label{font-size:0.9em;word-break:break-all}
+.ref-item .del{background:none;border:none;color:#c62828;cursor:pointer;font-size:0.9em}
+.log-row{display:flex;gap:8px;padding:5px 0;border-bottom:1px solid #f5f0ee;font-size:0.82em}
+.log-row:last-child{border-bottom:none}
+.log-row .act{flex:0 0 90px;font-weight:600}
+.log-row .path{color:#999;word-break:break-all;flex:1}
+.act-imported{color:#2e7d32}.act-no_face{color:#c98a3d}.act-not_child{color:#c98a3d}.act-no_date{color:#999}.act-similar_dup{color:#3b6ea5}.act-culled{color:#999}.act-before_start{color:#bbb}.act-dup{color:#bbb}.act-failed{color:#c62828}
+.msg{text-align:center;padding:10px;border-radius:8px;margin-bottom:14px;display:none}
+.msg.ok{background:#e8f5e9;color:#2e7d32;display:block}
+.msg.err{background:#fce4ec;color:#c62828;display:block}
+.empty{text-align:center;color:#999;padding:30px 0}
+.file-upload{border:2px dashed #e5e5e5;border-radius:12px;padding:20px;text-align:center;cursor:pointer}
+.file-upload:hover{border-color:#e8776f}
+.file-upload input{display:none}
+.file-upload p{color:#999;font-size:0.85em}
+@media(max-width:768px){.container{padding:24px 14px}.header h1{font-size:1.4em}}
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <h1>📡 NAS 同步管理</h1>
+    <a href="/">&larr; 回到时间线</a> · <a href="/admin/review">📥 审核</a>
+  </div>
+  <input type="hidden" id="csrfToken" value="{{ csrf_token() }}">
+  <div id="msg" class="msg"></div>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="status" type="button">状态</button>
+    <button class="tab" data-tab="refs" type="button">基准照</button>
+    <button class="tab" data-tab="settings" type="button">阈值</button>
+    <button class="tab" data-tab="history" type="button">历史</button>
+    <button class="tab" data-tab="unclassified" type="button">未归类</button>
+  </div>
+
+  <!-- 状态 -->
+  <div id="sec-status">
+    <div class="card">
+      <h2>同步状态</h2>
+      <div class="kv"><span class="k">状态</span><span class="v">{% if state %}<span class="st st-{{ state.status }}">{{ state.status }}</span>{% else %}—{% endif %}</span></div>
+      {% if state %}
+      <div class="kv"><span class="k">消息</span><span class="v">{{ state.message or '—' }}</span></div>
+      <div class="kv"><span class="k">上次扫描</span><span class="v">{{ state.last_scan_at or '—' }}</span></div>
+      <div class="kv"><span class="k">上次成功</span><span class="v">{{ state.last_success_at or '—' }}</span></div>
+      <div class="kv"><span class="k">累计导入</span><span class="v">{{ state.imported_total }}</span></div>
+      <div class="kv"><span class="k">累计跳过</span><span class="v">{{ state.skipped_total }}</span></div>
+      <div class="kv"><span class="k">增量游标</span><span class="v">{{ state.cursor or '—' }}</span></div>
+      {% endif %}
+    </div>
+    <button class="btn btn-ok" id="triggerBtn" type="button" style="width:100%;padding:13px;font-size:1em">⚡ 立即触发一轮扫描</button>
+  </div>
+
+  <!-- 基准照 -->
+  <div id="sec-refs" style="display:none">
+    <div class="card">
+      <h2>添加基准照（孩子人脸）</h2>
+      <div class="file-upload" id="refDrop">
+        <input type="file" id="refInput" accept="image/*,.heic,.heif">
+        <p>📷 点击选择一张孩子正脸照片</p>
+      </div>
+      <p style="font-size:0.8em;color:#999;margin-top:8px">上传后 worker 会在下一轮自动提取人脸并加入基准照。</p>
+    </div>
+    <div class="card">
+      <h2>现有基准照（{{ refs|length }}）</h2>
+      {% for r in refs %}
+      <div class="ref-item">
+        <span class="label">{{ r.label or ('基准照 #' ~ r.id) }} <span style="color:#bbb;font-size:0.8em">{{ r.created_at[:10] if r.created_at }}</span></span>
+        <button class="del" data-ref="{{ r.id }}" type="button">删除</button>
+      </div>
+      {% else %}
+      <div class="empty">暂无基准照，先添加一张孩子照片</div>
+      {% endfor %}
+      {% if ref_queue %}
+      <h2 style="margin-top:16px">待处理队列</h2>
+      {% for q in ref_queue %}
+      <div class="ref-item"><span class="label">{{ q.label }}</span><span class="st st-{{ 'idle' if q.status=='done' else ('error' if q.status=='failed' else 'scanning') }}">{{ q.status }}</span></div>
+      {% endfor %}
+      {% endif %}
+      <button class="btn btn-no" id="resetCacheBtn" type="button" style="width:100%;margin-top:16px">🔄 清空人脸缓存（下次全量重算）</button>
+    </div>
+  </div>
+
+  <!-- 阈值 -->
+  <div id="sec-settings" style="display:none">
+    <div class="card">
+      <h2>阈值与参数（worker 下一轮生效）</h2>
+      <div class="form-group"><label>人脸相似度阈值 FACE_THRESHOLD（0~1，越低越宽松）</label><input type="text" data-key="FACE_THRESHOLD" value="{{ settings.FACE_THRESHOLD }}"></div>
+      <div class="form-group"><label>每天最多照片数 MAX_PHOTOS</label><input type="text" data-key="MAX_PHOTOS" value="{{ settings.MAX_PHOTOS }}"></div>
+      <div class="form-group"><label>相似去重阈值 PHASH_THRESHOLD（汉明距离）</label><input type="text" data-key="PHASH_THRESHOLD" value="{{ settings.PHASH_THRESHOLD }}"></div>
+      <div class="form-group"><label>回收站保留天数 TRASH_DAYS</label><input type="text" data-key="TRASH_DAYS" value="{{ settings.TRASH_DAYS }}"></div>
+      <div class="form-group"><label>最小文件字节 MIN_FILE_SIZE</label><input type="text" data-key="MIN_FILE_SIZE" value="{{ settings.MIN_FILE_SIZE }}"></div>
+      <button class="btn btn-ok" id="saveSettings" type="button" style="width:100%;padding:12px">保存设置</button>
+    </div>
+  </div>
+
+  <!-- 历史 -->
+  <div id="sec-history" style="display:none">
+    <div class="card">
+      <h2>导入历史（最近 100 条）</h2>
+      {% for l in logs %}
+      <div class="log-row">
+        <span class="act act-{{ l.action }}">{{ l.action }}</span>
+        <span class="path">{{ l.source_path }}</span>
+      </div>
+      {% else %}
+      <div class="empty">暂无记录</div>
+      {% endfor %}
+    </div>
+  </div>
+
+  <!-- 未归类 -->
+  <div id="sec-unclassified" style="display:none">
+    <div class="card">
+      <h2>未归类统计</h2>
+      <div class="kv"><span class="k">无拍摄日期 no_date</span><span class="v">{{ unclassified.no_date }}</span></div>
+      <div class="kv"><span class="k">未检测到人脸 no_face</span><span class="v">{{ unclassified.no_face }}</span></div>
+      <div class="kv"><span class="k">非孩子人脸 not_child</span><span class="v">{{ unclassified.not_child }}</span></div>
+      <p style="font-size:0.8em;color:#999;margin-top:10px">这些照片已按规则过滤（NAS 原件不受影响）。如需重新处理，请在「历史」中查看详情或调整阈值后手动触发全量扫描。</p>
+    </div>
+  </div>
+</div>
+<script nonce="{{ csp_nonce() }}">
+const csrf = document.getElementById('csrfToken').value;
+const msgEl = document.getElementById('msg');
+function show(m, ok) { msgEl.textContent = m; msgEl.className = 'msg ' + (ok ? 'ok' : 'err'); if (ok) setTimeout(() => msgEl.className = 'msg', 2500); }
+async function post(url, body) {
+  const opt = {method: 'POST', headers: {'X-CSRF-Token': csrf}};
+  if (body) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
+  const r = await fetch(url, opt);
+  let j = {}; try { j = await r.json(); } catch (e) {}
+  if (!r.ok || j.error) throw new Error(j.error || '操作失败');
+  return j;
+}
+
+// Tabs
+document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
+  document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+  t.classList.add('active');
+  ['status','refs','settings','history','unclassified'].forEach(k => {
+    document.getElementById('sec-' + k).style.display = (k === t.dataset.tab) ? '' : 'none';
+  });
+}));
+
+// 手动触发
+document.getElementById('triggerBtn').addEventListener('click', async () => {
+  const b = document.getElementById('triggerBtn'); b.disabled = true;
+  try { await post('/api/nas/trigger'); show('已触发，worker 将在下轮立即执行', true); }
+  catch (e) { show(e.message, false); }
+  b.disabled = false;
+});
+
+// 保存设置
+document.getElementById('saveSettings').addEventListener('click', async () => {
+  const body = {};
+  document.querySelectorAll('#sec-settings input[data-key]').forEach(i => body[i.dataset.key] = i.value.trim());
+  try { await post('/api/nas/settings', body); show('设置已保存，worker 下一轮生效', true); }
+  catch (e) { show(e.message, false); }
+});
+
+// 基准照上传
+const refInput = document.getElementById('refInput');
+document.getElementById('refDrop').addEventListener('click', () => refInput.click());
+refInput.addEventListener('change', async () => {
+  if (!refInput.files.length) return;
+  const fd = new FormData();
+  fd.append('ref', refInput.files[0]);
+  try {
+    const r = await fetch('/api/nas/refs', {method: 'POST', headers: {'X-CSRF-Token': csrf}, body: fd});
+    const j = await r.json();
+    if (!r.ok || j.error) throw new Error(j.error || '上传失败');
+    show('已加入队列，worker 下轮自动提取人脸', true);
+    setTimeout(() => location.reload(), 1200);
+  } catch (e) { show(e.message, false); }
+});
+
+// 删除基准照
+document.querySelectorAll('button[data-ref]').forEach(b => b.addEventListener('click', async () => {
+  if (!confirm('删除该基准照？')) return;
+  try {
+    const r = await fetch('/api/nas/refs/' + b.dataset.ref, {method: 'DELETE', headers: {'X-CSRF-Token': csrf}});
+    const j = await r.json();
+    if (!r.ok || j.error) throw new Error(j.error || '删除失败');
+    location.reload();
+  } catch (e) { show(e.message, false); }
+}));
+
+// 清空人脸缓存
+const resetBtn = document.getElementById('resetCacheBtn');
+if (resetBtn) resetBtn.addEventListener('click', async () => {
+  if (!confirm('清空人脸识别缓存并强制全量重算？下次扫描会重新对全部照片做人脸判定。')) return;
+  try {
+    await post('/api/nas/reset-cache');
+    show('已清空，worker 下轮将全量重算', true);
+  } catch (e) { show(e.message, false); }
+});
+</script>
+</body>
+</html>

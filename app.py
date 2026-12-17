@@ -28,6 +28,9 @@ app = Flask(__name__)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, '.env'))
 
+# 必须在 load_dotenv 之后导入：nas_summary 的配置从环境读取（.env / compose）
+from nas_summary import generate_summary, extract_gps, reverse_geocode, grid_key  # noqa: E402
+
 def _resolve_path(value, default):
     """Resolve a configured path: absolute as-is, relative to BASE_DIR."""
     value = (value or '').strip() or default
@@ -624,6 +627,29 @@ def init_db():
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )''')
     db.execute('CREATE INDEX IF NOT EXISTS idx_nas_import_log_hash ON nas_import_log(source_hash)')
+
+    # AI 情景总结：坐标→地名缓存（docs §13.2，M2 地点线预留）
+    db.execute('''CREATE TABLE IF NOT EXISTS nas_geo_cache (
+        geo_key TEXT PRIMARY KEY,      -- lat/lon 按 ~100m 网格取整
+        place TEXT NOT NULL,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+
+    # M3 管理：可调配置（阈值等）+ 手动触发标志（docs §9.2）
+    db.execute('''CREATE TABLE IF NOT EXISTS nas_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )''')
+    mcols = [r[1] for r in db.execute('PRAGMA table_info(nas_sync_state)')]
+    if 'manual_trigger' not in mcols:
+        db.execute('ALTER TABLE nas_sync_state ADD COLUMN manual_trigger INTEGER NOT NULL DEFAULT 0')
+    db.execute('''CREATE TABLE IF NOT EXISTS nas_ref_queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        path TEXT NOT NULL,
+        label TEXT DEFAULT '',
+        status TEXT DEFAULT 'pending',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
     
     # Add indexes for better performance
     db.execute('CREATE INDEX IF NOT EXISTS idx_entries_entry_date ON entries(entry_date)')
@@ -787,12 +813,47 @@ def recover_pending_conversions():
             # Finalize synchronously (mp4 exists -> ready, else failed)
             convert_video_async(src_path, mp4_path, app.config['DATABASE'], m['id'])
 
+def dhash_image(path):
+    """64-bit difference hash（与 nas_sync 一致，用于跨天/手动重复检测）。"""
+    from PIL import ImageOps
+    img = Image.open(path)
+    img = ImageOps.exif_transpose(img).convert('L').resize((9, 8), Image.Resampling.LANCZOS)
+    px = img.tobytes()
+    bits = 0
+    for r in range(8):
+        for c in range(8):
+            bits = (bits << 1) | (1 if px[r * 9 + c] > px[r * 9 + c + 1] else 0)
+    return bits
+
+
+def hamming(a, b):
+    return bin(a ^ b).count('1')
+
+
+def phash_hex(bits):
+    return f'{bits:016x}'
+
+
+def find_similar_media(db, phash_int, threshold=10):
+    """返回与给定 phash 相似的现有媒体（entry_id, filename）列表（docs §M5）。"""
+    rows = db.execute("SELECT entry_id, filename, phash FROM media WHERE phash != ''").fetchall()
+    out = []
+    for r in rows:
+        try:
+            if hamming(phash_int, int(r['phash'], 16)) <= threshold:
+                out.append((r['entry_id'], r['filename']))
+        except (ValueError, TypeError):
+            pass
+    return out
+
+
 def save_uploaded_files(eid, files):
     edir = os.path.join(app.config['UPLOAD_FOLDER'], str(eid))
     os.makedirs(edir, exist_ok=True)
     db = get_db()
     count = 0
     extracted_dates = []  # Store dates extracted from files
+    duplicates = []  # 疑似重复（跨天/手动上传）
     
     for f in files:
         if not f or not f.filename or not allowed_file(f.filename):
@@ -856,9 +917,18 @@ def save_uploaded_files(eid, files):
         else:
             mtype = 'video' if ext in VIDEO_EXT else 'image'
             
-            # Compress image and generate thumbnail
+            # 疑似重复检测：压缩前在原始图上算 dHash（与 NAS 导入一致）
+            phex = ''
             thumb_path = None
             if mtype == 'image' and ext in {'jpg', 'jpeg', 'png', 'gif'}:
+                try:
+                    ph = dhash_image(fpath)
+                    phex = phash_hex(ph)
+                    for deid, dfn in find_similar_media(db, ph):
+                        if deid != eid:
+                            duplicates.append({'entry_id': deid, 'filename': dfn})
+                except Exception:
+                    pass
                 # Compress the original image
                 compress_image(fpath, max_size=1200, quality=80)
                 
@@ -869,17 +939,16 @@ def save_uploaded_files(eid, files):
             
             poster = f'{eid}/{os.path.basename(thumb_path)}' if thumb_path and os.path.exists(thumb_path) else ''
             
-            db.execute('INSERT INTO media (entry_id,filename,filepath,media_type,poster) VALUES (?,?,?,?,?)',
-                       (eid, fn, f'{eid}/{new_fn}', mtype, poster))
+            db.execute('INSERT INTO media (entry_id,filename,filepath,media_type,poster,phash) VALUES (?,?,?,?,?,?)',
+                       (eid, fn, f'{eid}/{new_fn}', mtype, poster, phex))
             if mtype == 'video':
                 threading.Thread(target=extract_thumb_async, args=(fpath,), daemon=True).start()
         count += 1
     db.commit()
     
     # Return the earliest date found, or None
-    if extracted_dates:
-        return count, min(extracted_dates)
-    return count, None
+    earliest = min(extracted_dates) if extracted_dates else None
+    return count, earliest, duplicates
 
 @app.route('/')
 def timeline():
@@ -1061,8 +1130,9 @@ def create_entry():
         app.logger.error(f'Database error creating entry: {e}')
         return jsonify({'error':'数据库错误'}), 500
     
-    count, extracted_date = save_uploaded_files(eid, files)
-    return jsonify({'id':eid, 'success':True, 'entry_date':entry_date})
+    count, extracted_date, duplicates = save_uploaded_files(eid, files)
+    return jsonify({'id':eid, 'success':True, 'entry_date':entry_date,
+                    'duplicates':duplicates})
 
 @app.route('/api/extract-date', methods=['POST'])
 def extract_date_from_files():
@@ -1171,8 +1241,8 @@ def upload_media(eid):
     # CSRF validation
     if not validate_csrf():
         return jsonify({'error':'CSRF token 无效'}), 403
-    count, _ = save_uploaded_files(eid, request.files.getlist('media'))
-    return jsonify({'success':True, 'uploaded':count})
+    count, _, duplicates = save_uploaded_files(eid, request.files.getlist('media'))
+    return jsonify({'success':True, 'uploaded':count, 'duplicates':duplicates})
 
 @app.route('/api/media/<int:mid>', methods=['DELETE'])
 def delete_media(mid):
@@ -1336,6 +1406,93 @@ def review_reject(eid):
 def review_restore(eid):
     return _review_action(eid, 'restore')
 
+
+def resolve_place(db, paths):
+    """地点线（docs §13.1/13.2）：从当天照片提取 GPS，聚类取主地点，
+    逆地理编码（带 nas_geo_cache 缓存）。Returns 中文地名 str（可为空串）。"""
+    from collections import Counter
+    coords = []
+    for p in paths:
+        g = extract_gps(p)
+        if g:
+            coords.append(g)
+    if not coords:
+        return ''
+    counter = Counter(grid_key(lat, lon) for lat, lon in coords)
+    places = []
+    for key, _ in counter.most_common(2):
+        row = db.execute('SELECT place FROM nas_geo_cache WHERE geo_key=?',
+                         (key,)).fetchone()
+        if row and row['place']:
+            places.append(row['place'])
+            continue
+        try:
+            lat, lon = map(float, key.split(','))
+        except ValueError:
+            continue
+        place = reverse_geocode(lat, lon)
+        if place:
+            db.execute('INSERT OR REPLACE INTO nas_geo_cache (geo_key, place) VALUES (?,?)',
+                       (key, place))
+            db.commit()
+            places.append(place)
+    # 去重、保序
+    seen = set()
+    out = []
+    for p in places:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return '、'.join(out)
+
+
+@app.route('/api/review/<int:eid>/edit', methods=['POST'])
+def review_edit(eid):
+    """审核页内联编辑：保存标题+正文，手动编辑后 content_auto=0（docs §13.5）。"""
+    if not session.get('auth'):
+        return jsonify({'error': 'unauthorized'}), 401
+    if not validate_csrf():
+        return jsonify({'error': 'CSRF token 无效'}), 403
+    db = get_db()
+    e = db.execute('SELECT * FROM entries WHERE id=?', (eid,)).fetchone()
+    if not e:
+        return jsonify({'error': '条目不存在'}), 404
+    data = request.get_json() or {}
+    title = (data.get('title') or '').strip()
+    content = (data.get('content') or '').strip()
+    if not title or not content:
+        return jsonify({'error': '标题和内容不能为空'}), 400
+    db.execute('UPDATE entries SET title=?, content=?, content_auto=0 WHERE id=?',
+               (title, content, eid))
+    db.commit()
+    app.logger.info(f'Review edit: entry {eid}')
+    return jsonify({'success': True})
+
+
+@app.route('/api/review/<int:eid>/summarize', methods=['POST'])
+def review_summarize(eid):
+    """为待审核条目重新生成情景总结（docs §13.5）。"""
+    if not session.get('auth'):
+        return jsonify({'error': 'unauthorized'}), 401
+    if not validate_csrf():
+        return jsonify({'error': 'CSRF token 无效'}), 403
+    db = get_db()
+    e = db.execute('SELECT * FROM entries WHERE id=?', (eid,)).fetchone()
+    if not e:
+        return jsonify({'error': '条目不存在'}), 404
+    media = db.execute('SELECT filepath FROM media WHERE entry_id=? ORDER BY id',
+                       (eid,)).fetchall()
+    paths = [os.path.join(app.config['UPLOAD_FOLDER'], m['filepath']) for m in media]
+    place = resolve_place(db, paths)
+    summary = generate_summary(paths, e['entry_date'], place=place)
+    if not summary:
+        return jsonify({'error': '总结生成失败，请检查网关配置或稍后重试'}), 502
+    db.execute('UPDATE entries SET content=?, content_auto=1 WHERE id=?',
+               (summary, eid))
+    db.commit()
+    app.logger.info(f'Review summarize: entry {eid}')
+    return jsonify({'success': True, 'content': summary})
+
 @app.route('/api/review/approve-batch', methods=['POST'])
 def review_approve_batch():
     if not session.get('auth'):
@@ -1353,6 +1510,126 @@ def review_approve_batch():
         n += cur.rowcount
     db.commit()
     return jsonify({'success': True, 'approved': n})
+
+NAS_SETTING_DEFAULTS = {
+    'FACE_THRESHOLD': '0.40',
+    'MAX_PHOTOS': '9',
+    'PHASH_THRESHOLD': '10',
+    'TRASH_DAYS': '3',
+    'MIN_FILE_SIZE': '51200',
+}
+
+
+def _nas_ref_dir():
+    return os.path.join(os.path.dirname(app.config['UPLOAD_FOLDER']), 'nas-refs')
+
+
+@app.route('/admin/nas')
+def nas_admin():
+    """NAS 同步管理页（docs §9.2，M3）。"""
+    if not session.get('auth'):
+        return redirect('/login')
+    db = get_db()
+    state = db.execute('SELECT * FROM nas_sync_state WHERE id=1').fetchone()
+    refs = db.execute('SELECT * FROM nas_face_refs ORDER BY id DESC').fetchall()
+    ref_queue = db.execute('SELECT * FROM nas_ref_queue ORDER BY id DESC LIMIT 20').fetchall()
+    settings_rows = db.execute('SELECT * FROM nas_settings').fetchall()
+    settings = {}
+    for k, d in NAS_SETTING_DEFAULTS.items():
+        row = next((s for s in settings_rows if s['key'] == k), None)
+        settings[k] = row['value'] if row else d
+    logs = db.execute('SELECT * FROM nas_import_log ORDER BY id DESC LIMIT 100').fetchall()
+    unclassified = {}
+    for action in ('no_date', 'no_face', 'not_child'):
+        unclassified[action] = db.execute(
+            'SELECT COUNT(*) FROM nas_import_log WHERE action=?', (action,)).fetchone()[0]
+    return render_template('nas_admin.html', state=state, refs=refs, ref_queue=ref_queue,
+                           settings=settings, defaults=NAS_SETTING_DEFAULTS,
+                           logs=logs, unclassified=unclassified)
+
+
+@app.route('/api/nas/trigger', methods=['POST'])
+def nas_trigger():
+    if not session.get('auth'):
+        return jsonify({'error': 'unauthorized'}), 401
+    if not validate_csrf():
+        return jsonify({'error': 'CSRF token 无效'}), 403
+    db = get_db()
+    db.execute('INSERT OR IGNORE INTO nas_sync_state (id) VALUES (1)')
+    db.execute("UPDATE nas_sync_state SET manual_trigger=1 WHERE id=1")
+    db.commit()
+    return jsonify({'success': True})
+
+
+@app.route('/api/nas/settings', methods=['POST'])
+def nas_update_settings():
+    if not session.get('auth'):
+        return jsonify({'error': 'unauthorized'}), 401
+    if not validate_csrf():
+        return jsonify({'error': 'CSRF token 无效'}), 403
+    db = get_db()
+    data = request.get_json() or {}
+    for key in NAS_SETTING_DEFAULTS:
+        if key in data and data[key] is not None:
+            db.execute('INSERT OR REPLACE INTO nas_settings (key, value) VALUES (?,?)',
+                       (key, str(data[key]).strip()))
+    db.commit()
+    return jsonify({'success': True})
+
+
+@app.route('/api/nas/refs', methods=['POST'])
+def nas_add_ref():
+    if not session.get('auth'):
+        return jsonify({'error': 'unauthorized'}), 401
+    if not validate_csrf():
+        return jsonify({'error': 'CSRF token 无效'}), 403
+    f = request.files.get('ref')
+    if not f or not f.filename:
+        return jsonify({'error': '请选择基准照'}), 400
+    fn = secure_filename(f.filename) or 'ref.jpg'
+    if not allowed_file(fn):
+        return jsonify({'error': '不支持的文件类型'}), 400
+    refdir = _nas_ref_dir()
+    os.makedirs(refdir, exist_ok=True)
+    ts = datetime.now().strftime('%Y%m%d%H%M%S%f')
+    path = os.path.join(refdir, f'{ts}_{fn}')
+    f.save(path)
+    db = get_db()
+    db.execute('INSERT INTO nas_ref_queue (path, label) VALUES (?,?)', (path, fn))
+    db.execute('INSERT OR IGNORE INTO nas_sync_state (id) VALUES (1)')
+    db.execute('UPDATE nas_sync_state SET manual_trigger=1 WHERE id=1')
+    db.commit()
+    return jsonify({'success': True})
+
+
+@app.route('/api/nas/refs/<int:rid>', methods=['DELETE'])
+def nas_delete_ref(rid):
+    if not session.get('auth'):
+        return jsonify({'error': 'unauthorized'}), 401
+    if not validate_csrf():
+        return jsonify({'error': 'CSRF token 无效'}), 403
+    db = get_db()
+    db.execute('DELETE FROM nas_face_refs WHERE id=?', (rid,))
+    db.commit()
+    return jsonify({'success': True})
+
+
+@app.route('/api/nas/reset-cache', methods=['POST'])
+def nas_reset_cache():
+    """清空人脸缓存 + 强制全量重算（docs §M5：基准照更新批量重算）。"""
+    if not session.get('auth'):
+        return jsonify({'error': 'unauthorized'}), 401
+    if not validate_csrf():
+        return jsonify({'error': 'CSRF token 无效'}), 403
+    db = get_db()
+    db.execute('DELETE FROM nas_face_cache')
+    db.execute("DELETE FROM nas_import_log WHERE action IN ('no_face','not_child')")
+    db.execute('INSERT OR IGNORE INTO nas_sync_state (id) VALUES (1)')
+    db.execute("UPDATE nas_sync_state SET cursor='', last_full_scan_at=NULL, manual_trigger=1 WHERE id=1")
+    db.commit()
+    app.logger.info('NAS face cache reset (full re-scan triggered)')
+    return jsonify({'success': True})
+
 
 @app.context_processor
 def inject_pending_count():

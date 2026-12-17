@@ -154,6 +154,10 @@ zoey@192.168.31.116:/vol1/1001/zoey-photos /home/steven/child-diary/data/nas-inb
 | WebDAV + rclone mount | fnOS 支持 WebDAV；rclone 挂载带缓存，适合小文件多的场景 |
 | fnOS Docker 跑 Immich | 重方案：手机改传 Immich，走其公开 API。仅在以上方案受阻时考虑 |
 
+> **通道无关性（M5）**：worker 只从 `NAS_INBOX_PATH` 只读扫描，与底层通道解耦。
+> 无论 sshfs / NFS / cifs / rclone(WebDAV)，只要挂载点存在且可读（§3.3 健康检测）
+> 即可直接复用，无需改 worker 代码。切换时只需换 fstab/systemd 挂载命令。
+
 ### 3.3 挂载健康检测
 
 worker 每轮扫描前检查：

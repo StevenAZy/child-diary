@@ -30,6 +30,13 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
 .btn-no{background:#f5f0ee;color:#999}
 .btn-no:hover{background:#ece4e1;color:#c62828}
 .btn-edit{background:#f5f0ee;color:#666;text-decoration:none;display:inline-block}
+.btn-regen{background:#fff4e5;color:#c98a3d}
+.btn-regen:hover{background:#ffe8c9}
+.ai-badge{display:inline-block;background:#fff4e5;color:#c98a3d;border-radius:8px;padding:0 6px;font-size:0.75em;margin-left:4px}
+.title-edit{width:100%;padding:6px 8px;border:1.5px solid #e5e5e5;border-radius:8px;font-size:1.05em;font-weight:600;font-family:inherit;color:#333;margin-bottom:2px}
+.content-edit{width:100%;padding:8px;border:1.5px solid #e5e5e5;border-radius:8px;font-size:0.9em;font-family:inherit;color:#666;min-height:60px;resize:vertical;margin:8px 0}
+.btn-save{background:#e8f0fe;color:#3b6ea5}
+.btn-save:hover{background:#d9e6fb}
 .btn-batch{width:100%;padding:12px;margin-bottom:16px;background:#e8776f;color:#fff;border:none;border-radius:12px;font-size:1em;font-weight:600;cursor:pointer}
 .btn-batch:hover{background:#d4665e}
 .remaining{font-size:0.8em;color:#c98a3d;margin-top:4px}
@@ -43,7 +50,7 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
 <div class="container">
   <div class="header">
     <h1>📥 审核 NAS 导入</h1>
-    <a href="/">&larr; 回到时间线</a> · <a href="/admin">写日记</a>
+    <a href="/">&larr; 回到时间线</a> · <a href="/admin">写日记</a> · <a href="/admin/nas">📡 NAS</a>
   </div>
   <input type="hidden" id="csrfToken" value="{{ csrf_token() }}">
   <div class="tabs">
@@ -55,19 +62,21 @@ body{font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;backgro
     {% if pending %}
     <button class="btn-batch" id="approveAll" type="button">全部通过（{{ pending|length }} 条）</button>
     {% for e in pending %}
-    <div class="card">
-      <div class="date">{{ e.entry_date }}{% if e.source == 'nas' %} · 📥 NAS{% endif %}</div>
-      <h2>{{ e.title }}</h2>
-      <div class="content">{{ e.content }}</div>
+    <div class="card" data-id="{{ e.id }}">
+      <div class="date">{{ e.entry_date }}{% if e.source == 'nas' %} · 📥 NAS{% endif %}{% if e.content_auto %}<span class="ai-badge">✨ AI 草稿</span>{% endif %}</div>
+      <input class="title-edit" value="{{ e.title }}">
+      <textarea class="content-edit">{{ e.content }}</textarea>
       <div class="thumbs">
         {% for m in media_map.get(e.id, []) %}
         <a href="/uploads/{{ m.filepath }}" target="_blank" rel="noopener"><img src="/uploads/{{ m.poster or m.filepath }}" alt="{{ m.filename }}" loading="lazy"></a>
         {% endfor %}
       </div>
       <div class="actions">
+        <button class="btn btn-save" type="button" data-act="save" data-id="{{ e.id }}">保存修改</button>
         <button class="btn btn-ok" type="button" data-act="approve" data-id="{{ e.id }}">通过</button>
         <button class="btn btn-no" type="button" data-act="reject" data-id="{{ e.id }}">拒绝</button>
-        <a class="btn btn-edit" href="/edit/{{ e.id }}">编辑</a>
+        <a class="btn btn-edit" href="/edit/{{ e.id }}">完整编辑</a>
+        {% if e.source == 'nas' %}<button class="btn btn-regen" type="button" data-act="summarize" data-id="{{ e.id }}">✨ 重新生成</button>{% endif %}
       </div>
     </div>
     {% endfor %}
@@ -116,9 +125,16 @@ document.addEventListener('click', async (ev) => {
   const id = b.dataset.id, a = b.dataset.act;
   if (a === 'reject' && !confirm('拒绝后进入回收站，{{ trash_days }} 天内可恢复。确定拒绝？')) return;
   if (a === 'purge' && !confirm('永久删除该条目及其照片，不可恢复（NAS 原件不受影响）。确定？')) return;
+  if (a === 'summarize' && !confirm('重新生成 AI 总结？将覆盖当前正文。')) return;
   b.disabled = true;
   let ok;
-  if (a === 'purge') ok = await act('/api/entries/' + id, 'DELETE');
+  if (a === 'save') {
+    const card = b.closest('.card');
+    const title = card.querySelector('.title-edit').value.trim();
+    const content = card.querySelector('.content-edit').value.trim();
+    if (!title || !content) { alert('标题和内容不能为空'); b.disabled = false; return; }
+    ok = await act('/api/review/' + id + '/edit', 'POST', {title, content});
+  } else if (a === 'purge') ok = await act('/api/entries/' + id, 'DELETE');
   else ok = await act('/api/review/' + id + '/' + a);
   if (ok) location.reload(); else b.disabled = false;
 });

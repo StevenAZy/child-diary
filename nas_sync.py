@@ -33,7 +33,9 @@ from werkzeug.utils import secure_filename
 
 import app as appmod
 from app import (connect_db, extract_image_date, compress_image,
-                 convert_heic, generate_thumbnail)
+                 convert_heic, generate_thumbnail, resolve_place,
+                 extract_video_date, convert_video, generate_thumb)
+from nas_summary import generate_summary, SUMMARY_ENABLED
 
 log = logging.getLogger('nas_sync')
 logging.basicConfig(level=logging.INFO,
@@ -61,6 +63,8 @@ NOTIFY_BARK_URL = os.environ.get('NAS_NOTIFY_BARK_URL', '')
 NOTIFY_MIN_INTERVAL = int(os.environ.get('NAS_NOTIFY_MIN_INTERVAL', '3600'))
 
 IMAGE_EXTS = {'jpg', 'jpeg', 'png', 'heic', 'heif'}
+VIDEO_EXTS = {'mov', 'mp4', 'webm', 'm4v'}
+MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS
 # Conclusions that are final: rescan skips these without re-processing.
 TERMINAL_ACTIONS = {'imported', 'dup', 'no_face', 'not_child', 'no_date',
                     'before_start', 'similar_dup', 'culled'}
@@ -198,6 +202,29 @@ def capture_time(path):
         return datetime.min
 
 
+def extract_video_frame(video_path, t=1.0):
+    """用 ffmpeg 抽一帧（临时 jpg）做人脸判定/特征。返回路径或 None。"""
+    import subprocess
+    import tempfile
+    fd, out = tempfile.mkstemp(suffix='.jpg')
+    os.close(fd)
+    try:
+        r = subprocess.run(
+            ['ffmpeg', '-v', 'error', '-ss', str(t), '-i', video_path,
+             '-vframes', '1', '-q:v', '2', '-y', out],
+            capture_output=True, timeout=60)
+        if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+            return out
+        os.remove(out)
+        return None
+    except Exception:
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+        return None
+
+
 # ---- face recognition ----
 
 class FaceEngine:
@@ -289,6 +316,43 @@ def set_state(db, **kw):
     db.commit()
 
 
+def load_settings(db):
+    """从 nas_settings 表读取可调配置，覆盖默认值（docs §9.2 M3）。"""
+    global FACE_THRESHOLD, MAX_PHOTOS, PHASH_THRESHOLD, TRASH_DAYS, MIN_FILE_SIZE
+    rows = db.execute('SELECT key, value FROM nas_settings').fetchall()
+    for r in rows:
+        k, v = r['key'], r['value']
+        try:
+            if k == 'FACE_THRESHOLD':
+                FACE_THRESHOLD = float(v)
+            elif k == 'MAX_PHOTOS':
+                MAX_PHOTOS = int(v)
+            elif k == 'PHASH_THRESHOLD':
+                PHASH_THRESHOLD = int(v)
+            elif k == 'TRASH_DAYS':
+                TRASH_DAYS = int(v)
+            elif k == 'MIN_FILE_SIZE':
+                MIN_FILE_SIZE = int(v)
+        except (ValueError, TypeError):
+            pass
+
+
+def process_ref_queue(db, engine):
+    """处理基准照队列（docs §9.2）：抽人脸 → 加基准照。"""
+    rows = db.execute("SELECT * FROM nas_ref_queue WHERE status='pending'").fetchall()
+    for r in rows:
+        try:
+            engine.add_ref(db, r['path'])
+            db.execute("UPDATE nas_ref_queue SET status='done' WHERE id=?", (r['id'],))
+            db.commit()
+            log.info('基准照已添加: %s', r['label'])
+        except Exception:
+            log.exception('基准照添加失败: %s', r['path'])
+            db.execute("UPDATE nas_ref_queue SET status='failed' WHERE id=?", (r['id'],))
+            db.commit()
+    return len(rows)
+
+
 def log_action(db, path, sha, action, entry_id=None, detail=''):
     # Independent connection: import logs stay durable even when the day's
     # import transaction rolls back (WAL + busy_timeout handle concurrency).
@@ -338,13 +402,13 @@ def mount_ok(inbox):
 
 
 def scan_inbox(inbox, cursor_ts=None):
-    """Yield (path, mtime) for candidate images; incremental when cursor_ts
-    is given (mtime > cursor), otherwise full."""
+    """Yield (path, mtime) for candidate images/videos; incremental when
+    cursor_ts is given (mtime > cursor), otherwise full."""
     out = []
     for root, _dirs, files in os.walk(inbox):
         for fn in files:
             ext = fn.rsplit('.', 1)[-1].lower() if '.' in fn else ''
-            if ext not in IMAGE_EXTS:
+            if ext not in MEDIA_EXTS:
                 continue
             path = os.path.join(root, fn)
             try:
@@ -456,6 +520,47 @@ def _import_one(db, eid, cand, edir):
         raise
 
 
+def _import_one_video(db, eid, cand, edir):
+    """Copy + convert (MOV→MP4) + thumbnail + INSERT media for a video.
+    Raises on failure; caller cleans up."""
+    src = cand['path']
+    fn = secure_filename(os.path.basename(src)) or 'video.mov'
+    ts = datetime.now().strftime('%H%M%S%f')
+    new_fn = f'{ts}_{fn}'
+    fpath = os.path.join(edir, new_fn)
+    shutil.copy2(src, fpath)
+    try:
+        orig_dir = os.path.join(edir, 'originals')
+        os.makedirs(orig_dir, exist_ok=True)
+        shutil.copy2(fpath, os.path.join(orig_dir, new_fn))
+        ext = new_fn.rsplit('.', 1)[1].lower()
+        final_fn, final_path = new_fn, fpath
+        if ext != 'mp4':
+            mp4_fn = new_fn.rsplit('.', 1)[0] + '.mp4'
+            mp4_path = os.path.join(edir, mp4_fn)
+            if not convert_video(fpath, mp4_path):
+                raise RuntimeError('MOV 转 MP4 失败')
+            final_fn, final_path = mp4_fn, mp4_path
+        thumb_fn = final_fn.rsplit('.', 1)[0] + '_thumb.jpg'
+        thumb_path = os.path.join(edir, thumb_fn)
+        poster = ''
+        if generate_thumb(final_path, thumb_path):
+            poster = f'{eid}/{thumb_fn}'
+        cur = db.execute('INSERT INTO media (entry_id, filename, filepath, media_type, poster, '
+                         'status, source_hash, source_path, phash) VALUES (?,?,?,?,?,?,?,?,?)',
+                         (eid, fn, f'{eid}/{final_fn}', 'video', poster, 'ready',
+                          cand['hash'], src, phash_hex(cand['phash'])))
+        return cur.lastrowid
+    except Exception:
+        for p in (fpath, os.path.join(edir, 'originals', new_fn)):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+        raise
+
+
 def import_day(db, date, cands, updir=None):
     """Dedup + quality-select + cap + import one day's candidates.
     cands: [{'path','hash','similarity'}]. Returns (entry_id, imported_count).
@@ -470,11 +575,13 @@ def import_day(db, date, cands, updir=None):
     os.makedirs(edir, exist_ok=True)
     existing = [int(r['phash'], 16) for r in
                 db.execute("SELECT phash FROM media WHERE entry_id=? AND phash != ''", (eid,))]
-    # Perceptual features for candidates.
+    # Perceptual features for candidates (video 用抽帧 probe)。
     for c in cands:
-        c['phash'] = dhash_image(c['path'])
-        c['quality'] = quality_score(c['path'])
-        c['time'] = capture_time(c['path'])
+        probe = c.get('probe', c['path'])
+        c['phash'] = dhash_image(probe)
+        c['quality'] = quality_score(probe)
+        if 'time' not in c:
+            c['time'] = capture_time(c['path'])
     kept = []
     for cluster in cluster_similar(cands, PHASH_THRESHOLD):
         best = max(cluster, key=lambda c: c['quality'])
@@ -499,7 +606,10 @@ def import_day(db, date, cands, updir=None):
     try:
         for c in chosen:
             try:
-                _import_one(db, eid, c, edir)
+                if c.get('kind') == 'video':
+                    _import_one_video(db, eid, c, edir)
+                else:
+                    _import_one(db, eid, c, edir)
                 logs.append((c['path'], c['hash'], 'imported', eid, ''))
                 imported += 1
             except Exception as e:
@@ -528,6 +638,43 @@ def import_day(db, date, cands, updir=None):
     for lg in logs:
         log_action(db, *lg)
     return eid, imported
+
+
+# ---- AI summary (docs §13) ----
+
+def summarize_pending(db, updir=None):
+    """对 pending 的 NAS 条目（仍是模板文案）补写情景总结。
+
+    与导入解耦：先完成 pending 导入，总结失败仅回落模板文案、不阻塞。
+    幂等：已生成（content_auto=1）或人工编辑过的条目不会被重复覆盖。
+    Returns 成功生成的数量。
+    """
+    updir = updir or upload_dir()
+    rows = db.execute(
+        "SELECT * FROM entries WHERE source='nas' AND status='pending' "
+        "AND content_auto=0 AND content LIKE '自动导入%'"
+    ).fetchall()
+    n = 0
+    for e in rows:
+        try:
+            media = db.execute(
+                'SELECT filepath FROM media WHERE entry_id=? ORDER BY id',
+                (e['id'],)).fetchall()
+            paths = [os.path.join(updir, m['filepath']) for m in media]
+            place = resolve_place(db, paths)
+            summary = generate_summary(paths, e['entry_date'], place=place)
+            if not summary:
+                log.info('summary skipped (no result): entry %s', e['id'])
+                continue
+            db.execute('UPDATE entries SET content=?, content_auto=1 WHERE id=?',
+                       (summary, e['id']))
+            db.commit()
+            n += 1
+            log.info('summary generated: entry %s (%s) -> %s',
+                     e['id'], e['entry_date'], summary)
+        except Exception:
+            log.exception('summary failed: entry %s', e['id'])
+    return n
 
 
 # ---- trash ----
@@ -614,11 +761,15 @@ def run_round(db, engine, full=False, now=None):
         set_state(db, status='error', message=msg, last_scan_at=str(now))
         log.error(msg)
         return stats
+    state = get_state(db)
+    load_settings(db)
+    engine.threshold = FACE_THRESHOLD
+    if not engine.mock:
+        process_ref_queue(db, engine)
     if not engine.mock and not engine.refs:
-        set_state(db, status='error', message='请先添加孩子基准照（--add-ref）',
+        set_state(db, status='idle', message='等待添加基准照（/admin/nas 或 --add-ref）',
                   last_scan_at=str(now))
         return stats
-    state = get_state(db)
     if not full and due_full_scan(state, now):
         full = True
     cursor_ts = None
@@ -638,46 +789,71 @@ def run_round(db, engine, full=False, now=None):
         return stats
     groups = {}
     max_mtime = cursor_ts or 0
-    for i, (path, mtime) in enumerate(files):
-        max_mtime = max(max_mtime, mtime)
-        if i and i % BATCH_SIZE == 0:
-            time.sleep(BATCH_SLEEP)
-        sha = ''
-        try:
-            sha = sha256_file(path)
-            prior = known_conclusion(db, sha)
-            if prior:
-                stats['skipped'] += 1
-                continue
-            date = extract_image_date(path, allow_fallback=False)
-            if not date or date < '2000-01-01':
-                log_action(db, path, sha, 'no_date')
-                stats['skipped'] += 1
-                continue
-            if date < START_DATE:
-                log_action(db, path, sha, 'before_start')
-                stats['skipped'] += 1
-                continue
-            has_face, matched, sim, embs = engine.analyze(path)
-            db.execute('INSERT OR REPLACE INTO nas_face_cache '
-                       '(source_hash, source_path, has_face, matched, similarity, embeddings, updated_at) '
-                       'VALUES (?,?,?,?,?,?,?)',
-                       (sha, path, has_face, matched, sim, json.dumps(embs), str(now)))
-            db.commit()
-            if not has_face:
-                log_action(db, path, sha, 'no_face')
-                stats['skipped'] += 1
-                continue
-            if not matched:
-                log_action(db, path, sha, 'not_child')
-                stats['skipped'] += 1
-                continue
-            groups.setdefault(date, []).append({'path': path, 'hash': sha, 'similarity': sim})
-        except Exception as e:
-            log.exception('process failed: %s', path)
+    temp_frames = []
+    try:
+        for i, (path, mtime) in enumerate(files):
+            max_mtime = max(max_mtime, mtime)
+            if i and i % BATCH_SIZE == 0:
+                time.sleep(BATCH_SLEEP)
+            sha = ''
             try:
-                log_action(db, path, sha, 'failed', detail=str(e)[:500])
-            except Exception:
+                sha = sha256_file(path)
+                prior = known_conclusion(db, sha)
+                if prior:
+                    stats['skipped'] += 1
+                    continue
+                ext = path.rsplit('.', 1)[-1].lower() if '.' in path else ''
+                is_video = ext in VIDEO_EXTS
+                probe = path
+                if is_video:
+                    frame = extract_video_frame(path)
+                    if not frame:
+                        log_action(db, path, sha, 'failed', detail='抽帧失败')
+                        stats['skipped'] += 1
+                        continue
+                    temp_frames.append(frame)
+                    probe = frame
+                    date = extract_video_date(path)
+                else:
+                    date = extract_image_date(path, allow_fallback=False)
+                if not date or date < '2000-01-01':
+                    log_action(db, path, sha, 'no_date')
+                    stats['skipped'] += 1
+                    continue
+                if date < START_DATE:
+                    log_action(db, path, sha, 'before_start')
+                    stats['skipped'] += 1
+                    continue
+                has_face, matched, sim, embs = engine.analyze(probe)
+                db.execute('INSERT OR REPLACE INTO nas_face_cache '
+                           '(source_hash, source_path, has_face, matched, similarity, embeddings, updated_at) '
+                           'VALUES (?,?,?,?,?,?,?)',
+                           (sha, path, has_face, matched, sim, json.dumps(embs), str(now)))
+                db.commit()
+                if not has_face:
+                    log_action(db, path, sha, 'no_face')
+                    stats['skipped'] += 1
+                    continue
+                if not matched:
+                    log_action(db, path, sha, 'not_child')
+                    stats['skipped'] += 1
+                    continue
+                cand = {'path': path, 'hash': sha, 'similarity': sim}
+                if is_video:
+                    cand['kind'] = 'video'
+                    cand['probe'] = probe
+                groups.setdefault(date, []).append(cand)
+            except Exception as e:
+                log.exception('process failed: %s', path)
+                try:
+                    log_action(db, path, sha, 'failed', detail=str(e)[:500])
+                except Exception:
+                    pass
+    finally:
+        for f in temp_frames:
+            try:
+                os.remove(f)
+            except OSError:
                 pass
     set_state(db, status='importing')
     for date in sorted(groups):
@@ -689,6 +865,8 @@ def run_round(db, engine, full=False, now=None):
                     stats['new_entries'].append(eid)
         except Exception:
             log.exception('import_day failed: %s', date)
+    if SUMMARY_ENABLED:
+        summarize_pending(db)
     purge_trashed(db, now=now)
     set_state(db, status='idle', message='', cursor=str(max_mtime),
               last_success_at=str(now),
@@ -705,6 +883,8 @@ def main():
     ap = argparse.ArgumentParser(description='NAS photo auto-import worker')
     ap.add_argument('--once', action='store_true', help='single round then exit')
     ap.add_argument('--full', action='store_true', help='force full scan')
+    ap.add_argument('--summarize-once', action='store_true',
+                    help='run one summary pass over pending entries then exit')
     ap.add_argument('--add-ref', metavar='PATH', help='add child reference photo')
     ap.add_argument('--test-notify', action='store_true', help='send Bark test push')
     ap.add_argument('--mock-face', action='store_true', help='skip model (pipeline dry-run)')
@@ -712,6 +892,11 @@ def main():
 
     db = connect_db(db_path())
     engine = FaceEngine(mock=args.mock_face)
+
+    if args.summarize_once:
+        n = summarize_pending(db)
+        print(f'情景总结完成：{n} 条' if n else '无待总结条目（或全部生成失败）')
+        return
 
     if args.test_notify:
         ok = notify_bark('child-diary 📥', 'Bark 通知通道测试成功 ✅')
@@ -730,9 +915,10 @@ def main():
     engine.load()
     engine.load_refs(db)
     if not engine.mock and not engine.refs:
-        set_state(db, status='error', message='请先添加孩子基准照（--add-ref）')
-        log.error('无基准照，退出。使用 --add-ref 添加孩子照片')
-        sys.exit(1)
+        # 不退出：基准照可随时通过 /admin/nas 上传（M3），worker 保持在线等待。
+        # run_round 内的校验会持续提示“请先添加基准照”。
+        set_state(db, status='idle', message='等待添加基准照（/admin/nas 或 --add-ref）')
+        log.warning('无基准照，等待通过 /admin/nas 添加')
 
     if args.once:
         run_round(db, engine, full=args.full)
@@ -747,6 +933,14 @@ def main():
                 set_state(db, status='error', message='round crashed, see logs')
             except Exception:
                 pass
+        # 手动触发：跳过 interval 立即再跑一轮（docs §9.2）
+        try:
+            st = get_state(db)
+            if st['manual_trigger']:
+                set_state(db, manual_trigger=0)
+                continue
+        except Exception:
+            pass
         time.sleep(SYNC_INTERVAL)
 
 
